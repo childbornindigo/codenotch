@@ -1,10 +1,11 @@
 import Combine
 import Foundation
 
-/// Watches `rh-watch-state.json` — the file Right Hand's own tmux-lane
-/// watcher writes, one entry per lane (`mypeptide`, `lux`, `collective`,
-/// `flex`, `brain`, `gcreno`, ...) — and publishes one `AgentSession` per
-/// lane found in it.
+/// Reads `rh_fleet` off the mini's `RHStatusEndpoint` — the same shape
+/// Right Hand's own tmux-lane watcher used to write straight to
+/// `rh-watch-state.json`, one entry per lane (`mypeptide`, `lux`,
+/// `collective`, `flex`, `brain`, `gcreno`, ...) — and publishes one
+/// `AgentSession` per lane found in it.
 ///
 /// These lanes aren't independent providers with their own quota; they're one
 /// fleet. `ActivitySummary`'s existing reduction (any lane waiting → the whole
@@ -13,30 +14,22 @@ import Foundation
 /// monitor is registered under a single synthetic id (`"rh-fleet"`, see
 /// `RightHandFleetProvider` below) rather than one id per lane.
 ///
-/// Polled on an interval rather than file-watched: the source file is
-/// rewritten wholesale by an external process on its own cadence, and
-/// `CodexActivityMonitor`/`AntigravityActivityMonitor` show this codebase is
-/// comfortable polling a file it does not own rather than reaching for a
-/// `DispatchSource` on every source. `ClaudeSessionMonitor`'s directory watch
-/// is worth it there because Claude Code writes the instant its own state
-/// changes; nothing here changes that calculus for a single file replaced by
-/// an unrelated process.
+/// Polled on an interval rather than file-watched, same as when this read the
+/// file directly: `CodexActivityMonitor`/`AntigravityActivityMonitor` show
+/// this codebase is comfortable polling a source it does not own on its own
+/// cadence rather than reaching for a `DispatchSource` on every source, and an
+/// HTTP status endpoint has nothing to watch a descriptor on regardless.
 @MainActor
 final class RightHandLaneMonitor: ObservableObject, AgentActivityMonitor {
     @Published private(set) var sessions: [AgentSession] = []
     var sessionsPublisher: AnyPublisher<[AgentSession], Never> { $sessions.eraseToAnyPublisher() }
 
-    private let path: URL
     private let interval: TimeInterval
     private var timer: Timer?
 
-    init(path: URL = RightHandLaneMonitor.defaultPath, interval: TimeInterval = 5) {
-        self.path = path
+    init(interval: TimeInterval = 5) {
         self.interval = interval
     }
-
-    nonisolated static let defaultPath = URL(fileURLWithPath: NSHomeDirectory())
-        .appendingPathComponent(".hermes/workspace/memory/rh-watch-state.json")
 
     func start() {
         rescan()
@@ -53,18 +46,21 @@ final class RightHandLaneMonitor: ObservableObject, AgentActivityMonitor {
     }
 
     private func rescan() {
-        let found = Self.read(path: path)
-        guard found != sessions else { return }
-        sessions = found
+        Task { [weak self] in
+            let found = await Self.read()
+            await MainActor.run {
+                guard let self, found != self.sessions else { return }
+                self.sessions = found
+            }
+        }
     }
 
-    static func read(path: URL) -> [AgentSession] {
-        guard let data = try? Data(contentsOf: path) else { return [] }
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
-        guard let lanes = try? decoder.decode([String: LaneRecord].self, from: data) else { return [] }
-
-        return lanes
+    /// No `~/.rh-status-token` yet, or the endpoint could not be reached:
+    /// degrades to no lanes rather than throwing — the same "nothing to show
+    /// yet" this app treats as normal everywhere else a credential is missing.
+    static func read() async -> [AgentSession] {
+        guard let response = try? await RHStatusEndpoint.fetch() else { return [] }
+        return response.rhFleet
             .map { laneID, record in session(laneID: laneID, record: record) }
             .sorted { $0.id < $1.id }
     }

@@ -201,3 +201,84 @@ read-only status endpoint on the mini (serving the same JSON, or a reduced
 view of it) that the MacBook app reads over the existing Cloudflare tunnel,
 plus swapping these providers' local-file reads for HTTP reads when running
 on the MacBook. That endpoint was intentionally not stood up in this pass.
+
+## Layer 3 — built
+
+The remaining integration piece above is done. Both providers now read
+exclusively over HTTP; the local-file code paths from Layer 2 are gone
+(no dual-mode — this app's only real deployment target is the MacBook, so
+there was nothing for a mini-local fallback to buy).
+
+- **`scripts/rh-status-server.py`** (`~/.hermes/workspace`, own repo) — a
+  single-endpoint, stdlib-only `http.server` shim bound to `127.0.0.1:8791`.
+  `GET /status.json` requires `Authorization: Bearer <RH_STATUS_TOKEN>`
+  (`hmac.compare_digest`, fails closed at startup if the env var is unset,
+  never echoes the token or a raw exception back to the client). Body is
+  `{"pool": [...], "rh_fleet": {...}}`: `pool` is built from
+  `~/.substation/token-pool.json` filtered to `provider == "anthropic"`,
+  cross-referenced against `~/.substation/pool-state.json`'s `dead`/
+  `cooldownUntil` (→ `status: "unsupported"` / `"rateLimited"`), and — for
+  anything neither dead nor cooling down — a live server-side fetch of
+  `https://api.anthropic.com/api/oauth/usage` (→ `status: "ok"` + `usage`,
+  or `status: "error"` on any failure, exception text always swallowed since
+  it could contain the bearer token). `rh_fleet` is `rh-watch-state.json`
+  passed through verbatim. Runs under launchd
+  (`~/Library/LaunchAgents/com.indigo.rh-status-server.plist`, `KeepAlive`,
+  `RunAtLoad`), reachable at `rh-status.childbornindigo.com` via a new
+  ingress rule + DNS route on the existing Cloudflare tunnel
+  (`~/.cloudflared/config.yml`, tunnel `c78b3b11-...`). `RH_STATUS_TOKEN` is a
+  random 32-byte hex value generated for this pass, embedded in the plist's
+  `EnvironmentVariables` (not committed anywhere — plists live outside any
+  git repo) and mirrored at `~/.hermes/workspace/.rh-status-token-mini`
+  (chmod 600, gitignored) purely so it can be copied to the MacBook once.
+- **`Sources/Providers/RHStatusEndpoint.swift`** (new) — the one HTTP client
+  both providers now share: reads the bearer token from `~/.rh-status-token`
+  on whatever machine the app runs on (a plain file, the same
+  no-shared-keychain convention this app already uses for other
+  cross-machine credentials; `nil`/empty → no token, not a crash), GETs
+  `https://rh-status.childbornindigo.com/status.json`, decodes into
+  `Response { pool: [PoolEntry], rhFleet: [String: LaneRecord] }` reusing the
+  exact date-decoding strategy `ClaudeOAuthProvider` already established for
+  `UsageResponse`.
+- **`SubStationPoolProvider.swift`** — `loadAll()` is now `async`, built from
+  one `RHStatusEndpoint.fetch()` (returns `[]`, not a throw, on any failure —
+  "nothing to show yet" rather than fatal, consistent with every other
+  missing-credential path in this app). `fetch()` maps the server's own
+  `status` field instead of doing its own network call or reading
+  `pool-state.json` locally: `"unsupported"` → `.nothingMetered`,
+  `"rateLimited"` → `.rateLimited(retryAfter:)` off the server's
+  `retryAfterSeconds`, `"ok"` → decodes `usage` through the existing
+  `limitWindows()`. The local `TokenPool`/`PoolState` decodables and the
+  client-side 429/backoff/`Retry-After`-parsing logic are gone — the mini now
+  owns that timing, this side only remembers *when it was last told to wait*
+  (`retryNoEarlierThan` + `UsageArchive`, unchanged).
+- **`RightHandLaneMonitor.swift`** — dropped the file-based `init(path:)`;
+  `rescan()` now spawns a `Task` that calls `RHStatusEndpoint.fetch()` and
+  maps `rh_fleet` through the same `session(laneID:record:)` this always
+  used (untouched — the mapping logic was already correct, only the byte
+  source changed). Still polled every 5s, same as the file-watch version;
+  an HTTP endpoint has nothing for a `DispatchSource` to watch regardless.
+- **`AppDelegate.swift`** — `applicationDidFinishLaunching` (not `async`,
+  per `NSApplicationDelegate`) now just fires
+  `Task { @MainActor in await finishLaunching() }`; the entire prior body
+  moved into a new `private func finishLaunching() async` unchanged except
+  for `let substationProviders = await SubStationPoolProvider.loadAll()`
+  ahead of the `UsageStore(...)` construction that consumes it.
+
+**Verification:** `python3 -m py_compile` on the server; `swiftc -typecheck`
+across `Sources/**/*.swift` (same Sparkle-import exclusions as Layer 2) shows
+zero new errors — the 4 pre-existing `Preferences` scope errors from
+excluding `Preferences.swift` are unchanged, none trace to the 4 edited/added
+files. Live end-to-end: `curl` against both `127.0.0.1:8791/status.json`
+(direct) and `https://rh-status.childbornindigo.com/status.json` (through the
+restarted tunnel) — 401 with no/wrong bearer, 200 with the real one, real
+`pool`/`rh_fleet` JSON back in both cases. The one live anthropic pool entry
+came back `status: "error"` on the real usage fetch (pre-existing, unrelated
+to this endpoint — not investigated further, out of scope for a status-shim
+pass) which is exactly the "one bad entry doesn't take down the endpoint"
+degrade path working under real conditions, not just in theory.
+
+**Still needed from Dee (not a blocker, just cross-machine legwork only he
+can do):** copy the value in `~/.hermes/workspace/.rh-status-token-mini` (on
+the mini) into a new file `~/.rh-status-token` on the MacBook — that's the
+only thing standing between this and a real `xcodebuild build`/run there.

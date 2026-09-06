@@ -38,6 +38,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.regular)
         guard !isRunningTests else { return }
 
+        // `SubStationPoolProvider.loadAll()` now reads the mini's status
+        // endpoint over HTTP rather than a local file, so it needs `await` —
+        // this delegate callback itself is not async, so the rest of launch
+        // (previously inline here) runs inside this one task instead. Nothing
+        // downstream of it depends on returning to the caller synchronously:
+        // `NSApplicationDelegate` does not require `applicationDidFinishLaunching`
+        // to have finished setting up any window before it returns.
+        Task { @MainActor in
+            await finishLaunching()
+        }
+    }
+
+    private func finishLaunching() async {
         let controller = NotchWindowController()
 
         // `CODENOTCH_DEMO=1` puts the design frame's three providers on screen
@@ -67,11 +80,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // it drew every provider from the archive and only dropped the
             // switched-off ones once the binding below delivered.
             Log.usage.info("claude profiles: \(self.claudeProfiles.map(\.displayPath).joined(separator: ", "), privacy: .public)")
+            let substationProviders = await SubStationPoolProvider.loadAll()
             let store = UsageStore(
                 providers: claudeProfiles.map { ClaudeOAuthProvider(profile: $0) }
                     + [CursorLocalProvider(), CodexLocalProvider(), AntigravityProvider(),
                        GLMProvider()]
-                    + SubStationPoolProvider.loadAll()
+                    + substationProviders
                     + [RightHandFleetProvider()]
                     + webProviders,
                 disconnected: preferences.disconnectedProviders

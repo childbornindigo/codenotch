@@ -3,10 +3,11 @@ import os
 
 /// One ring per Anthropic account SubStation rotates requests through.
 ///
-/// Reads the same usage endpoint `ClaudeOAuthProvider` reads — the numbers are
-/// still Anthropic's, so this is `.official` too. The only thing that differs
-/// is where the bearer token comes from: SubStation's own token-pool file
-/// rather than a keychain item Claude Code manages. See
+/// Reads the same usage numbers `ClaudeOAuthProvider` reads — the numbers are
+/// still Anthropic's, so this is `.official` too — but by way of the mini's
+/// own `RHStatusEndpoint` rather than a direct fetch: this app's only real
+/// deployment target is Dee's MacBook, and the token pool / rotation-health
+/// files this provider is modeled on only exist on the mini. See
 /// `SUBSTATION-PROVIDER-PLAN.md` for the shape this was designed against.
 actor SubStationPoolProvider: UsageProvider {
     nonisolated let id: String
@@ -17,58 +18,42 @@ actor SubStationPoolProvider: UsageProvider {
     /// `id`, which is namespaced so it can never collide with the
     /// keychain-backed `"claude"` provider if both are shown at once.
     private let entryID: String
-    private let tokenPoolURL: URL
-    private let poolStateURL: URL
 
-    private let endpoint = URL(string: "https://api.anthropic.com/api/oauth/usage")!
     private let session: URLSession
     private let archive: UsageArchive
 
-    /// Set when the endpoint (or the pool's own cooldown) says to wait. Until
-    /// it passes, refreshes are skipped without touching the network — same
-    /// bargain `ClaudeOAuthProvider` makes.
+    /// Set when the endpoint (or the pool's own cooldown, relayed through it)
+    /// says to wait. Until it passes, refreshes are skipped without touching
+    /// the network — same bargain `ClaudeOAuthProvider` makes. The wait length
+    /// itself is now the server's call (`retryAfterSeconds`, off its own
+    /// `pool-state.json` cooldown), not computed here.
     private var retryNoEarlierThan: Date?
-    private var consecutiveRateLimits = 0
 
     init(entryID: String,
          displayName: String,
-         tokenPoolURL: URL = SubStationPoolProvider.defaultTokenPoolURL,
-         poolStateURL: URL = SubStationPoolProvider.defaultPoolStateURL,
          session: URLSession = .shared,
          archive: UsageArchive = UsageArchive()) {
         self.entryID = entryID
         self.id = "substation-\(entryID)"
         self.displayName = displayName
-        self.tokenPoolURL = tokenPoolURL
-        self.poolStateURL = poolStateURL
         self.session = session
         self.archive = archive
         self.retryNoEarlierThan = archive.loadBackoffUntil(providerID: self.id)
     }
 
-    static let defaultTokenPoolURL = URL(fileURLWithPath: NSHomeDirectory())
-        .appendingPathComponent(".substation/token-pool.json")
-    static let defaultPoolStateURL = URL(fileURLWithPath: NSHomeDirectory())
-        .appendingPathComponent(".substation/pool-state.json")
-
-    /// One instance per `anthropic` entry in the token pool, in file order —
+    /// One instance per `anthropic` entry in the status endpoint's `pool` —
     /// the same shape `ClaudeOAuthProvider` uses for multiple `ClaudeProfile`s.
-    /// `token-pool.json` also carries live secrets for other providers (an
-    /// OpenAI refresh token among them), which is why this filters to
-    /// `provider == "anthropic"` rather than reading every entry it finds.
-    static func loadAll(tokenPoolURL: URL = defaultTokenPoolURL,
-                         poolStateURL: URL = defaultPoolStateURL) -> [SubStationPoolProvider] {
-        guard let pool = TokenPool.load(from: tokenPoolURL) else { return [] }
-        return pool.tokens
-            .filter { $0.provider == "anthropic" }
-            .map { entry in
-                SubStationPoolProvider(
-                    entryID: entry.id,
-                    displayName: entry.id,
-                    tokenPoolURL: tokenPoolURL,
-                    poolStateURL: poolStateURL
-                )
-            }
+    /// This now needs the network (the token pool it used to enumerate
+    /// locally lives only on the mini), so this is `async`; see the call site
+    /// in `AppDelegate.swift`. A missing `~/.rh-status-token` or an
+    /// unreachable endpoint yields no providers rather than throwing — the
+    /// same "nothing to show yet" the rest of this app treats as normal
+    /// rather than fatal.
+    static func loadAll() async -> [SubStationPoolProvider] {
+        guard let response = try? await RHStatusEndpoint.fetch() else { return [] }
+        return response.pool.map { entry in
+            SubStationPoolProvider(entryID: entry.id, displayName: entry.id)
+        }
     }
 
     func fetchSnapshot() async throws -> ProviderSnapshot {
@@ -78,28 +63,13 @@ actor SubStationPoolProvider: UsageProvider {
             throw UsageProviderError.rateLimited(retryAfter: remaining)
         }
 
-        // Health bookkeeping is re-read on every fetch, not cached: it is an
-        // ordinary file SubStation itself rewrites on every rotation, not
-        // something this app owns a copy of. It carries no usage percentage —
-        // only whether the live fetch below is worth attempting at all.
-        if let health = PoolState.load(from: poolStateURL)?.entry(withID: entryID) {
-            if health.dead {
-                throw UsageProviderError.nothingMetered("Marked dead in the pool")
-            }
-            if let cooldownUntil = health.cooldownDate, cooldownUntil > Date() {
-                throw UsageProviderError.rateLimited(retryAfter: cooldownUntil.timeIntervalSinceNow)
-            }
-        }
-
         do {
             let snapshot = try await fetch()
             retryNoEarlierThan = nil
-            consecutiveRateLimits = 0
             archive.saveBackoffUntil(nil, providerID: id)
             return snapshot
         } catch let error as UsageProviderError {
             if case .rateLimited(let retryAfter) = error {
-                consecutiveRateLimits += 1
                 retryNoEarlierThan = Date().addingTimeInterval(retryAfter)
                 archive.saveBackoffUntil(retryNoEarlierThan, providerID: id)
             }
@@ -108,82 +78,43 @@ actor SubStationPoolProvider: UsageProvider {
     }
 
     private func fetch() async throws -> ProviderSnapshot {
-        guard let token = currentToken() else {
-            // The pool file exists but no longer carries this entry — the
-            // account was rotated out from under this instance.
+        let response: RHStatusEndpoint.Response
+        do {
+            response = try await RHStatusEndpoint.fetch(session: session)
+        } catch RHStatusEndpoint.FetchError.noToken {
+            // No `~/.rh-status-token` on this machine yet — the same
+            // "nothing to read" status `dead: true` maps to below, since
+            // there is equally nothing this provider can do about it itself.
+            throw UsageProviderError.nothingMetered("No ~/.rh-status-token found")
+        }
+
+        guard let entry = response.pool.first(where: { $0.id == entryID }) else {
+            // The endpoint's pool no longer carries this entry — the account
+            // was rotated out from under this instance.
             throw UsageProviderError.needsAuth
         }
 
-        var request = URLRequest(url: endpoint)
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        request.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
-        request.timeoutInterval = 15
-
-        Log.usage.debug("\(self.id, privacy: .public): GET /api/oauth/usage")
-        let (data, response) = try await session.data(for: request)
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-
-        if status == 401 || status == 403 {
-            // Rejected but unexpired: SubStation's copy has gone stale or the
-            // account behind it was pulled. Not this app's credential to
-            // refresh — the next pool read will pick up whatever SubStation
-            // rotates in next.
-            throw UsageProviderError.needsAuth
-        }
-        if status == 429 {
-            throw UsageProviderError.rateLimited(
-                retryAfter: Self.backoff(
-                    forAttempt: consecutiveRateLimits,
-                    retryAfter: Self.retryAfter(from: response)
-                )
+        switch entry.status {
+        case "unsupported":
+            throw UsageProviderError.nothingMetered(entry.reason ?? "Marked dead in the pool")
+        case "rateLimited":
+            throw UsageProviderError.rateLimited(retryAfter: entry.retryAfterSeconds ?? 60)
+        case "ok":
+            guard let usage = entry.usage else {
+                throw UsageProviderError.badResponse(status: 0)
+            }
+            return ProviderSnapshot(
+                id: id,
+                displayName: displayName,
+                glyph: glyph,
+                fidelity: .official,
+                status: .ok,
+                windows: usage.limitWindows(),
+                headlineID: "session"
             )
+        default:
+            throw UsageProviderError.badResponse(status: 0)
         }
-        guard (200..<300).contains(status) else {
-            throw UsageProviderError.badResponse(status: status)
-        }
-
-        let payload = try Self.decoder.decode(UsageResponse.self, from: data)
-        return ProviderSnapshot(
-            id: id,
-            displayName: displayName,
-            glyph: glyph,
-            fidelity: .official,
-            status: .ok,
-            windows: payload.limitWindows(),
-            headlineID: "session"
-        )
-    }
-
-    /// Read straight from the pool file on every call — an ordinary file, not
-    /// a keychain item, so there is no prompt to avoid re-reading behind and
-    /// nothing worth caching in memory.
-    private func currentToken() -> String? {
-        TokenPool.load(from: tokenPoolURL)?.tokens
-            .first { $0.id == entryID && $0.provider == "anthropic" }?
-            .token
-    }
-
-    static func backoff(forAttempt attempt: Int, retryAfter: TimeInterval?) -> TimeInterval {
-        let floor: TimeInterval = 60
-        let ceiling: TimeInterval = 15 * 60
-        let doubled = floor * pow(2, Double(min(attempt, 4)))
-        return min(ceiling, max(doubled, retryAfter ?? 0))
-    }
-
-    static func retryAfter(from response: URLResponse?) -> TimeInterval? {
-        guard let header = (response as? HTTPURLResponse)?
-            .value(forHTTPHeaderField: "Retry-After")?
-            .trimmingCharacters(in: .whitespaces)
-        else { return nil }
-
-        if let seconds = TimeInterval(header) { return max(0, seconds) }
-
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(identifier: "GMT")
-        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
-        guard let date = formatter.date(from: header) else { return nil }
-        return max(0, date.timeIntervalSinceNow)
     }
 
     /// SubStation manages this token pool itself; the notch only ever reads
@@ -194,66 +125,5 @@ actor SubStationPoolProvider: UsageProvider {
     nonisolated func forgetCachedCredential() {}
     nonisolated func account() -> ProviderAccount? {
         ProviderAccount(label: entryID, plan: nil, source: "SubStation", manageURL: nil)
-    }
-
-    private static let decoder: JSONDecoder = {
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
-        let withFraction = ISO8601DateFormatter()
-        withFraction.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let plain = ISO8601DateFormatter()
-        plain.formatOptions = [.withInternetDateTime]
-        decoder.dateDecodingStrategy = .custom { decoder in
-            let text = try decoder.singleValueContainer().decode(String.self)
-            if let date = withFraction.date(from: text) ?? plain.date(from: text) { return date }
-            throw DecodingError.dataCorrupted(
-                .init(codingPath: decoder.codingPath, debugDescription: "Unparseable date \(text)")
-            )
-        }
-        return decoder
-    }()
-}
-
-/// `~/.substation/token-pool.json`'s `tokens` array — every provider SubStation
-/// rotates, not only Anthropic's. Callers filter to the provider they want.
-private struct TokenPool: Decodable {
-    struct Entry: Decodable {
-        let id: String
-        let provider: String
-        let token: String
-    }
-    let tokens: [Entry]
-
-    static func load(from url: URL) -> TokenPool? {
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        return try? JSONDecoder().decode(TokenPool.self, from: data)
-    }
-}
-
-/// `~/.substation/pool-state.json` — rotation health bookkeeping, no usage
-/// numbers. What backs a status when the live fetch itself shouldn't run.
-private struct PoolState: Decodable {
-    struct Entry: Decodable {
-        let id: String
-        let dead: Bool
-        let cooldownUntil: Double?
-
-        /// Milliseconds-since-epoch, the same unit the pool's other timestamp
-        /// fields use.
-        var cooldownDate: Date? {
-            cooldownUntil.map { Date(timeIntervalSince1970: $0 / 1000) }
-        }
-    }
-    let entries: [Entry]
-
-    func entry(withID id: String) -> Entry? {
-        entries.first { $0.id == id }
-    }
-
-    static func load(from url: URL) -> PoolState? {
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
-        return try? decoder.decode(PoolState.self, from: data)
     }
 }
