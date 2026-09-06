@@ -150,3 +150,54 @@ many there are down to one working/waiting/idle arc.
 Nothing in `Sources/Model/`, `Sources/Features/ProviderRing.swift`, or
 `Sources/Notch/NotchViewModel.swift` needs to change — both additions are
 new implementations of protocols those files already consume generically.
+
+## Layer 2 — built
+
+Both providers landed on `substation-fork`, on this machine (the Mac mini),
+reading the local JSON files directly rather than over the network — see the
+one remaining integration piece below.
+
+- `Sources/Providers/SubStationPoolProvider.swift` — one instance per
+  `anthropic` entry in `~/.substation/token-pool.json` (`loadAll()`), same
+  live-fetch/backoff shape as `ClaudeOAuthProvider`. `dead: true` in
+  `~/.substation/pool-state.json` degrades to `.unsupported` (via
+  `UsageProviderError.nothingMetered`, the existing case that already maps
+  there — no new `UsageProviderError` case was needed); a live
+  `cooldownUntil` degrades to `.rateLimited`. Token is read fresh from disk on
+  every fetch, never cached in memory or logged.
+- `Sources/Sessions/RightHandLaneMonitor.swift` — polls
+  `~/.hermes/workspace/memory/rh-watch-state.json` (5s interval, matching
+  `CodexActivityMonitor`/`AntigravityActivityMonitor`'s polling shape rather
+  than `ClaudeSessionMonitor`'s `DispatchSource` watch — this file is
+  rewritten wholesale by an external process on its own cadence, not appended
+  to the instant state changes the way Claude Code's session files are, so a
+  directory watch buys nothing extra here). Maps every lane key to one
+  `AgentSession` per the table above; unrecognized `state` values fall back to
+  `.idle`. Also carries `RightHandFleetProvider`, the always-empty-`windows`
+  base provider the `"rh-fleet"` ring needs to exist — kept in the same file
+  since the two are only ever wired together. Reused `ProviderGlyph.third`
+  for the ring's mark rather than adding a `.rightHand` case, since drawing a
+  new traced outline was out of scope for this pass and `.third` is already
+  generic.
+- `Sources/App/AppDelegate.swift` — wired both in: `SubStationPoolProvider.loadAll()`
+  and `RightHandFleetProvider()` added to the `providers:` array (~line 71),
+  `"rh-fleet": RightHandLaneMonitor()` added to the `monitors` dict (~line 188).
+
+**Verification:** built and typechecked on the mini against the real SDK
+(`swiftc -typecheck`) with the project's non-SPM files included directly,
+since this machine has Command Line Tools only, not full Xcode.app, and the
+project depends on Sparkle via SPM which CLT cannot resolve. Zero errors or
+warnings trace to the new files or the `AppDelegate` edits; the only errors
+seen are pre-existing scope gaps introduced by excluding the
+Sparkle-dependent files from that ad-hoc compile, not real code faults. A
+real `xcodebuild build`/run — and eyeballing the two new rings — is a
+MacBook-only step, same caveat as Layer 1.
+
+**One remaining integration piece (not solved in this pass, by design):** the
+JSON these two providers read lives on the mini; the notch app itself runs on
+Dee's MacBook. So as shipped here, both providers only work when built and
+run *on the mini*. Getting them onto the MacBook's notch needs a tiny
+read-only status endpoint on the mini (serving the same JSON, or a reduced
+view of it) that the MacBook app reads over the existing Cloudflare tunnel,
+plus swapping these providers' local-file reads for HTTP reads when running
+on the MacBook. That endpoint was intentionally not stood up in this pass.
