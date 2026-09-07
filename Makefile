@@ -4,7 +4,7 @@ PROJECT := Codenotch.xcodeproj
 SCHEME  := Codenotch
 DEST    := platform=macOS,arch=arm64
 
-.PHONY: gen build test run clean
+.PHONY: gen build test run run-local build-local clean
 
 gen:
 	xcodegen generate
@@ -18,6 +18,25 @@ test: gen
 		-configuration Debug test
 
 run: build
+	@APP=$$(xcodebuild -project $(PROJECT) -scheme $(SCHEME) -destination '$(DEST)' \
+		-configuration Debug -showBuildSettings 2>/dev/null \
+		| awk -F' = ' '/ BUILT_PRODUCTS_DIR/ {print $$2; exit}')/Codenotch.app; \
+	pkill -x Codenotch || true; \
+	open "$$APP"
+
+# --- Local (ad-hoc signed) ---------------------------------------------------
+# For a machine without the Developer ID Application certificate (team
+# 6WFPL8B9FB lives only on the build mini). Ad-hoc signing needs no cert and no
+# team; hardened runtime is off automatically. Debug only — never distribute an
+# ad-hoc build. `make run-local` is the one clean command on a dev MacBook.
+ADHOC_SIGN := CODE_SIGN_IDENTITY="-" CODE_SIGN_STYLE=Automatic \
+	CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=YES DEVELOPMENT_TEAM=""
+
+build-local: gen
+	xcodebuild -project $(PROJECT) -scheme $(SCHEME) -destination '$(DEST)' \
+		-configuration Debug build $(ADHOC_SIGN)
+
+run-local: build-local
 	@APP=$$(xcodebuild -project $(PROJECT) -scheme $(SCHEME) -destination '$(DEST)' \
 		-configuration Debug -showBuildSettings 2>/dev/null \
 		| awk -F' = ' '/ BUILT_PRODUCTS_DIR/ {print $$2; exit}')/Codenotch.app; \
