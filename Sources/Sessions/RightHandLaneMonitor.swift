@@ -60,7 +60,21 @@ final class RightHandLaneMonitor: ObservableObject, AgentActivityMonitor {
     /// yet" this app treats as normal everywhere else a credential is missing.
     static func read() async -> [AgentSession] {
         guard let response = try? await RHStatusEndpoint.fetch() else { return [] }
-        return response.rhFleet
+        return sessions(from: response.rhFleet)
+    }
+
+    /// The pure fleet-dict-to-sessions reduction `read()` applies after its
+    /// network fetch — split out so the "GONE" filter is testable without a
+    /// live `RHStatusEndpoint`.
+    ///
+    /// "GONE" lanes (dead/absent — the watcher's own terminology, distinct
+    /// from an unrecognized state, which still falls through to `.idle` in
+    /// `session(laneID:record:)`) are dropped before mapping: they carry no
+    /// live state and can otherwise show a huge stale elapsed off a days-old
+    /// `last_progress`, crowding out real working lanes.
+    static func sessions(from rhFleet: [String: LaneRecord]) -> [AgentSession] {
+        rhFleet
+            .filter { $0.value.state != "GONE" }
             .map { laneID, record in session(laneID: laneID, record: record) }
             .sorted { $0.id < $1.id }
     }
@@ -86,7 +100,8 @@ final class RightHandLaneMonitor: ObservableObject, AgentActivityMonitor {
             detail: detail,
             state: state,
             waitingFor: waitingFor,
-            since: since
+            since: since,
+            hasTimestamp: sinceEpoch != nil
         )
     }
 }

@@ -368,7 +368,7 @@ private struct SessionRow: View {
             }
             SplitRow(
                 leading: detail,
-                trailing: ElapsedCopy.text(since: session.since, now: now),
+                trailing: session.hasTimestamp ? ElapsedCopy.text(since: session.since, now: now) : "",
                 leadingColor: Palette.textSecondary
             )
             .padding(.top, NotchLayout.sessionRowGap)
@@ -385,14 +385,7 @@ private struct SessionList: View {
     let cap: Int
 
     /// Busy sessions first, so what is hidden is what matters least.
-    private var ordered: [AgentSession] {
-        summary.sessions.sorted { a, b in
-            let rank: (AgentSession) -> Int = {
-                switch $0.state { case .waiting: 0; case .busy: 1; case .idle: 2 }
-            }
-            return rank(a) == rank(b) ? a.since > b.since : rank(a) < rank(b)
-        }
-    }
+    private var ordered: [AgentSession] { AgentSession.orderedByPriority(summary.sessions) }
 
     private var shown: [AgentSession] { Array(ordered.prefix(max(0, cap))) }
     private var hidden: Int { max(0, summary.sessions.count - shown.count) }

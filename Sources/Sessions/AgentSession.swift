@@ -24,4 +24,47 @@ struct AgentSession: Identifiable, Equatable {
     let waitingFor: String?
     /// When it entered its current state.
     let since: Date
+    /// False when the source had no usable timestamp for this session — the
+    /// elapsed-time display suppresses itself instead of deriving a number
+    /// from `since`, which would otherwise be a fabricated placeholder.
+    let hasTimestamp: Bool
+
+    /// Explicit memberwise init (rather than the implicit one) so
+    /// `hasTimestamp` can default to `true`: a stored property default alone
+    /// would drop the parameter from Swift's implicit memberwise init
+    /// entirely, leaving `RightHandLaneMonitor` with no way to pass `false`.
+    /// Every other call site (`ClaudeSessionMonitor`, `CursorActivityMonitor`,
+    /// `CodexActivityMonitor`, `AntigravityActivityMonitor`, etc.) always has
+    /// a real timestamp and keeps compiling unchanged by omitting the
+    /// argument.
+    init(
+        id: String,
+        name: String,
+        detail: String,
+        state: State,
+        waitingFor: String?,
+        since: Date,
+        hasTimestamp: Bool = true
+    ) {
+        self.id = id
+        self.name = name
+        self.detail = detail
+        self.state = state
+        self.waitingFor = waitingFor
+        self.since = since
+        self.hasTimestamp = hasTimestamp
+    }
+
+    /// Busy first, then waiting, then idle; ties broken most-recent-first.
+    /// What `SessionList.ordered` in `TooltipCard.swift` renders with — pulled
+    /// out to a pure function so the ranking is testable without reaching
+    /// into a `private` computed property on a SwiftUI `View` struct.
+    static func orderedByPriority(_ sessions: [AgentSession]) -> [AgentSession] {
+        sessions.sorted { a, b in
+            let rank: (AgentSession) -> Int = {
+                switch $0.state { case .busy: 0; case .waiting: 1; case .idle: 2 }
+            }
+            return rank(a) == rank(b) ? a.since > b.since : rank(a) < rank(b)
+        }
+    }
 }
