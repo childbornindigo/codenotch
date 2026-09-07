@@ -28,6 +28,12 @@ enum RHStatusEndpoint {
         let usage: UsageResponse?
         let retryAfterSeconds: Double?
         let reason: String?
+        /// Set when the account sits in the pool's `_benched_until_paid` list —
+        /// e.g. the main Claude OAuth with no active subscription. Still shown
+        /// as a ring so the whole pool is visible, just in a calm "parked"
+        /// state rather than a red error.
+        let benched: Bool?
+        let benchedReason: String?
     }
 
     /// Placed once by Dee on the MacBook — this app never mints or rotates it,

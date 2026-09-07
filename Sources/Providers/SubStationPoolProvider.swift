@@ -94,6 +94,26 @@ actor SubStationPoolProvider: UsageProvider {
             throw UsageProviderError.needsAuth
         }
 
+        // Benched accounts (e.g. the main Claude OAuth with no active
+        // subscription) still get a ring so the whole pool is visible, but
+        // show a calm "parked" state instead of a red error — unless the pool
+        // has since started metering them "ok", in which case fall through.
+        if entry.benched == true, entry.status != "ok" {
+            throw UsageProviderError.nothingMetered(
+                entry.benchedReason ?? entry.reason ?? "Benched — no active subscription"
+            )
+        }
+
+        // Benched accounts (e.g. the main Claude OAuth with no active
+        // subscription) still get a ring so the whole pool is visible, but
+        // show a calm "parked" state instead of a red error — unless the pool
+        // has since started metering them "ok", in which case fall through.
+        if entry.benched == true, entry.status != "ok" {
+            throw UsageProviderError.nothingMetered(
+                entry.benchedReason ?? entry.reason ?? "Benched — no active subscription"
+            )
+        }
+
         switch entry.status {
         case "unsupported":
             throw UsageProviderError.nothingMetered(entry.reason ?? "Marked dead in the pool")
