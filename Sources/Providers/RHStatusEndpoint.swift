@@ -15,10 +15,11 @@ enum RHStatusEndpoint {
         let pool: [PoolEntry]
         let rhFleet: [String: LaneRecord]
 
-        private enum CodingKeys: String, CodingKey {
-            case pool
-            case rhFleet = "rh_fleet"
-        }
+        // `decoder.keyDecodingStrategy = .convertFromSnakeCase` already rewrites
+        // the JSON's `rh_fleet` to `rhFleet` before key matching, so an explicit
+        // `rhFleet = "rh_fleet"` raw value here never matched and threw
+        // `keyNotFound` — silently emptying every tunnel-fed provider. Let the
+        // strategy do the conversion; no CodingKeys override needed.
     }
 
     struct PoolEntry: Decodable {
