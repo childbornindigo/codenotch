@@ -49,10 +49,24 @@ actor SubStationPoolProvider: UsageProvider {
     /// unreachable endpoint yields no providers rather than throwing — the
     /// same "nothing to show yet" the rest of this app treats as normal
     /// rather than fatal.
+    /// Pool entry ids the notch does not surface. `acct-cc-oauth` is a dead
+    /// Claude Code setup token with no org access; it is left in the pool but
+    /// not shown as a ring.
+    private static let hiddenEntryIDs: Set<String> = ["acct-cc-oauth"]
+
+    /// Human labels for the accounts, keyed by pool entry id. An unmapped id
+    /// falls back to its raw id so a newly added account still shows.
+    private static let displayNames: [String: String] = [
+        "acct-main-oauth": "Claude (main)",
+        "acct2-dsskerritt11": "Claude (dsskerritt11)",
+    ]
+
     static func loadAll() async -> [SubStationPoolProvider] {
         guard let response = try? await RHStatusEndpoint.fetch() else { return [] }
-        return response.pool.map { entry in
-            SubStationPoolProvider(entryID: entry.id, displayName: entry.id)
+        return response.pool.compactMap { entry in
+            guard !hiddenEntryIDs.contains(entry.id) else { return nil }
+            let name = displayNames[entry.id] ?? entry.id
+            return SubStationPoolProvider(entryID: entry.id, displayName: name)
         }
     }
 
@@ -92,16 +106,6 @@ actor SubStationPoolProvider: UsageProvider {
             // The endpoint's pool no longer carries this entry — the account
             // was rotated out from under this instance.
             throw UsageProviderError.needsAuth
-        }
-
-        // Benched accounts (e.g. the main Claude OAuth with no active
-        // subscription) still get a ring so the whole pool is visible, but
-        // show a calm "parked" state instead of a red error — unless the pool
-        // has since started metering them "ok", in which case fall through.
-        if entry.benched == true, entry.status != "ok" {
-            throw UsageProviderError.nothingMetered(
-                entry.benchedReason ?? entry.reason ?? "Benched — no active subscription"
-            )
         }
 
         // Benched accounts (e.g. the main Claude OAuth with no active

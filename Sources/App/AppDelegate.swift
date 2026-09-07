@@ -82,10 +82,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // switched-off ones once the binding below delivered.
             Log.usage.info("claude profiles: \(self.claudeProfiles.map(\.displayPath).joined(separator: ", "), privacy: .public)")
             let substationProviders = await SubStationPoolProvider.loadAll()
+            // The Claude rings come only from the SubStation pool (main and
+            // dsskerritt11), not the local `~/.claude` login: this MacBook is
+            // not signed into Claude Code itself, so a local ClaudeOAuthProvider
+            // only ever drew an unlabeled "Claude" ring that could not load.
+            // The pool's own rings are the two accounts, each labeled.
             let store = UsageStore(
-                providers: claudeProfiles.map { ClaudeOAuthProvider(profile: $0) }
-                    + [CursorLocalProvider(), CodexLocalProvider(), AntigravityProvider(),
-                       GLMProvider()]
+                providers: [CursorLocalProvider(), CodexLocalProvider(), AntigravityProvider(),
+                            GLMProvider()]
                     + substationProviders
                     + [RightHandFleetProvider()]
                     + webProviders,
