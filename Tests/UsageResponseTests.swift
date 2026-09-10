@@ -44,6 +44,7 @@ final class UsageResponseTests: XCTestCase {
     func testDecodesTheLiveShape() throws {
         let windows = try decode(live).limitWindows()
         XCTAssertEqual(windows.count, 2)
+        XCTAssertEqual(windows.map(\.duration), [18000, 604800])
         XCTAssertEqual(windows[0].id, "session")
         XCTAssertEqual(windows[0].label, "Current session")
         XCTAssertEqual(windows[0].usedFraction ?? -1, 0.52, accuracy: 0.0001)
@@ -80,6 +81,47 @@ final class UsageResponseTests: XCTestCase {
         """
         let windows = try decode(json).limitWindows()
         XCTAssertEqual(windows.map(\.label), ["Current session", "All models"])
+    }
+
+    /// The model-scoped weekly window reads "Scoped", because that is all its
+    /// kind says. The model it meters is named in the entry's own scope, and is
+    /// what the tooltip row should show — the same name Claude Code's own
+    /// `/usage` gives that window.
+    func testTheScopedWindowIsNamedAfterItsModel() throws {
+        let json = """
+        { "limits": [
+            { "kind": "session", "percent": 52, "resets_at": "2026-08-28T09:50:00.316290+00:00",
+              "scope": null },
+            { "kind": "weekly_scoped", "percent": 61,
+              "resets_at": "2026-09-02T17:00:00.316321+00:00",
+              "scope": { "model": { "display_name": "Fable", "id": "claude-fable-5-1" } } } ] }
+        """
+        let windows = try decode(json).limitWindows()
+        XCTAssertEqual(windows.map(\.label), ["Current session", "Fable"])
+        // The id stays the API's own kind: it keys the archive and the cell.
+        XCTAssertEqual(windows.map(\.id), ["session", "weekly_scoped"])
+    }
+
+    /// Named by the kind when the response names no model — honest, if terse.
+    func testAnUnscopedModelWindowFallsBackToTheKind() throws {
+        let json = """
+        { "limits": [ { "kind": "weekly_scoped", "percent": 61,
+                        "resets_at": "2026-09-02T17:00:00.316321+00:00", "scope": null } ] }
+        """
+        XCTAssertEqual(try decode(json).limitWindows().map(\.label), ["Scoped"])
+    }
+
+    /// The scope is a nicer name for a reading, not the reading. If its shape
+    /// changes the percentage still has to arrive.
+    func testAMalformedScopeDoesNotCostTheReading() throws {
+        let json = """
+        { "limits": [ { "kind": "weekly_scoped", "percent": 61,
+                        "resets_at": "2026-09-02T17:00:00.316321+00:00",
+                        "scope": "fable" } ] }
+        """
+        let windows = try decode(json).limitWindows()
+        XCTAssertEqual(windows.first?.usedFraction ?? -1, 0.61, accuracy: 0.0001)
+        XCTAssertEqual(windows.first?.label, "Scoped")
     }
 
     func testUnknownKindsGetAReadableLabel() {
@@ -177,6 +219,28 @@ final class UsageArchiveTests: XCTestCase {
         XCTAssertEqual(restored?.fetchedAt, taken)
     }
 
+    func testCodexDailyUsageRoundTripsWithTheQuotaReading() {
+        let defaults = makeDefaults()
+        let usage = CodexTokenUsage(
+            summary: .init(lifetimeTokens: 90, peakDailyTokens: 90,
+                            longestRunningTurnSeconds: 3600,
+                            currentStreakDays: 1, longestStreakDays: 3),
+            dailyUsageBuckets: [.init(
+                startDate: "2026-09-08", tokens: 90
+            )]
+        )
+        let snapshot = ProviderSnapshot(
+            id: "codex", displayName: "Codex", glyph: .openai,
+            fidelity: .official, status: .ok,
+            windows: [LimitWindow(id: "primary", label: "5h limit", usedFraction: 0.2)],
+            tokenUsage: usage
+        )
+        UsageArchive(defaults: defaults).save(["codex": (snapshot, Date())])
+
+        let restored = UsageArchive(defaults: defaults).load()["codex"]?.snapshot
+        XCTAssertEqual(restored?.tokenUsage, usage)
+    }
+
     /// A restored reading is never presented as live.
     func testRestoredReadingsComeBackStale() throws {
         let defaults = makeDefaults()
@@ -191,6 +255,7 @@ final class UsageArchiveTests: XCTestCase {
     func testEmptyArchiveIsNotAnError() {
         XCTAssertTrue(UsageArchive(defaults: makeDefaults()).load().isEmpty)
     }
+
 }
 
 /// `Retry-After: 0` is the endpoint's actual answer, and obeying it literally is
@@ -355,6 +420,51 @@ final class ResetWindowTests: XCTestCase {
         XCTAssertNil(snapshot.headline)
         XCTAssertEqual(snapshot.headlineText, "—")
         XCTAssertEqual(snapshot.windows.count, 1, "the weekly is still listed in the tooltip")
+    }
+
+    /// The second ring resolves the same way the headline does: by the id the
+    /// provider declared, not by position.
+    func testTheWeeklyRingResolvesTheDeclaredWindow() {
+        let snapshot = ProviderSnapshot(
+            id: "claude", displayName: "Claude", glyph: .claude,
+            fidelity: .official, status: .ok,
+            windows: [
+                LimitWindow(id: "session", label: "Session", usedFraction: 0.12),
+                LimitWindow(id: "weekly_all", label: "All models", usedFraction: 0.91)
+            ],
+            headlineID: "session", weeklyID: "weekly_all"
+        )
+        XCTAssertEqual(snapshot.weeklyWindow?.id, "weekly_all")
+        XCTAssertEqual(snapshot.weeklyFraction, 0.91)
+        XCTAssertEqual(snapshot.usedFraction, 0.12, "the headline is untouched")
+    }
+
+    /// A provider that picks its headline by whichever limit is tightest —
+    /// Antigravity does — will sometimes land on the weekly one. Two rings
+    /// reporting the same number is worse than one: it reads as a second fact
+    /// that happens to agree rather than as the same fact drawn twice.
+    func testNoSecondRingWhenTheHeadlineIsAlreadyTheWeekly() {
+        let snapshot = ProviderSnapshot(
+            id: "gemini", displayName: "Antigravity", glyph: .antigravity,
+            fidelity: .official, status: .ok,
+            windows: [LimitWindow(id: "gemini-weekly", label: "Weekly", usedFraction: 0.8)],
+            headlineID: "gemini-weekly", weeklyID: "gemini-weekly"
+        )
+        XCTAssertNil(snapshot.weeklyWindow)
+        XCTAssertNil(snapshot.weeklyFraction)
+        XCTAssertEqual(snapshot.headline?.id, "gemini-weekly", "the headline still draws it")
+    }
+
+    /// Declared but absent is not an error — the provider simply did not return
+    /// that window this time, and one ring is the honest answer.
+    func testAMissingWeeklyWindowDrawsNoSecondRing() {
+        let snapshot = ProviderSnapshot(
+            id: "claude", displayName: "Claude", glyph: .claude,
+            fidelity: .official, status: .ok,
+            windows: [LimitWindow(id: "session", label: "Session", usedFraction: 0.2)],
+            headlineID: "session", weeklyID: "weekly_all"
+        )
+        XCTAssertNil(snapshot.weeklyFraction)
     }
 
     /// A provider that declares no headline keeps the old positional rule.

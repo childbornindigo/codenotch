@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// One agent session, whichever tool it belongs to.
@@ -11,6 +12,7 @@ struct AgentSession: Identifiable, Equatable {
     enum State: Equatable {
         case busy
         case waiting
+        case success
         case idle
     }
 
@@ -24,19 +26,20 @@ struct AgentSession: Identifiable, Equatable {
     let waitingFor: String?
     /// When it entered its current state.
     let since: Date
-    /// False when the source had no usable timestamp for this session — the
-    /// elapsed-time display suppresses itself instead of deriving a number
-    /// from `since`, which would otherwise be a fabricated placeholder.
+    /// The agent's own process, when the tool publishes one.
+    ///
+    /// Only used to find the window it is running in — see `SessionFocus`.
+    /// Nil for the tools that report activity from a database or a log file
+    /// rather than from a process, and a nil here costs nothing but the ability
+    /// to jump to that session.
+    let processID: pid_t?
+    /// False when the source had no usable timestamp for this session; the UI
+    /// suppresses elapsed time instead of inventing one from a placeholder.
     let hasTimestamp: Bool
 
-    /// Explicit memberwise init (rather than the implicit one) so
-    /// `hasTimestamp` can default to `true`: a stored property default alone
-    /// would drop the parameter from Swift's implicit memberwise init
-    /// entirely, leaving `RightHandLaneMonitor` with no way to pass `false`.
-    /// Every other call site (`ClaudeSessionMonitor`, `CursorActivityMonitor`,
-    /// `CodexActivityMonitor`, `AntigravityActivityMonitor`, etc.) always has
-    /// a real timestamp and keeps compiling unchanged by omitting the
-    /// argument.
+    /// Written out rather than synthesised so `processID` can default to nil:
+    /// four of the five monitors have no pid to give, and `hasTimestamp` can
+    /// default to true for sources that do publish real state-change times.
     init(
         id: String,
         name: String,
@@ -44,6 +47,7 @@ struct AgentSession: Identifiable, Equatable {
         state: State,
         waitingFor: String?,
         since: Date,
+        processID: pid_t? = nil,
         hasTimestamp: Bool = true
     ) {
         self.id = id
@@ -52,17 +56,20 @@ struct AgentSession: Identifiable, Equatable {
         self.state = state
         self.waitingFor = waitingFor
         self.since = since
+        self.processID = processID
         self.hasTimestamp = hasTimestamp
     }
 
-    /// Busy first, then waiting, then idle; ties broken most-recent-first.
-    /// What `SessionList.ordered` in `TooltipCard.swift` renders with — pulled
-    /// out to a pure function so the ranking is testable without reaching
-    /// into a `private` computed property on a SwiftUI `View` struct.
+    /// Busy first, then waiting, then success, then idle; ties are newest first.
     static func orderedByPriority(_ sessions: [AgentSession]) -> [AgentSession] {
         sessions.sorted { a, b in
             let rank: (AgentSession) -> Int = {
-                switch $0.state { case .busy: 0; case .waiting: 1; case .idle: 2 }
+                switch $0.state {
+                case .busy:    return 0
+                case .waiting: return 1
+                case .success: return 2
+                case .idle:    return 3
+                }
             }
             return rank(a) == rank(b) ? a.since > b.since : rank(a) < rank(b)
         }

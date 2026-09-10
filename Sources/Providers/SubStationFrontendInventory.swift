@@ -25,7 +25,10 @@ enum SubStationFrontendInventory {
         localProviderID: String,
         poolKinds: Set<PoolProviderKind>
     ) -> Bool {
-        if poolKinds.contains(.openai), localProviderID == "codex" { return true }
+        if poolKinds.contains(.openai),
+           localProviderID == "codex" || localProviderID.hasPrefix("codex-") {
+            return true
+        }
         if poolKinds.contains(.anthropic), ClaudeProfile.isClaude(providerID: localProviderID) {
             return true
         }

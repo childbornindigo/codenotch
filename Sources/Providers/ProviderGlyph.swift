@@ -10,11 +10,29 @@ enum ProviderGlyph: String, Codable, Equatable {
     /// written under, and renaming it would make every stored reading for this
     /// provider undecodable.
     case antigravity = "gemini"
+    /// Gemini's own sparkle, for the provider that meters a raw API key.
+    ///
+    /// It cannot be called `gemini`: that raw value already names Antigravity's
+    /// arch inside every archived snapshot, and swapping its meaning would
+    /// redraw old readings as a mark they were never written for. So the
+    /// sparkle gets a key of its own instead.
+    case geminiSpark = "gemini-spark"
     case glm
+    case qwen
+    case gemma
+    case meta
+    case deepseek
+    case mistral
+    case grok
+    case opencode
+    case commandcode
+    case copilot
+    case ollama
+    case ollamaLocal = "ollama-local"
 
     /// If an asset with this name is in the bundle it wins over the traced
     /// outline — drop a PDF/SVG export from Figma in and it is picked up.
-    var assetName: String { "glyph-\(rawValue)" }
+    var assetName: String { self == .ollamaLocal ? "glyph-ollama" : "glyph-\(rawValue)" }
 
     /// How much to scale this mark so it reads the same size as the others.
     ///
@@ -33,8 +51,16 @@ enum ProviderGlyph: String, Codable, Equatable {
         case .cursor: return 0.97
         case .openai: return 0.94
         case .antigravity: return 1.0
+        case .geminiSpark: return 1.0
         case .glm:    return 0.95
+        case .grok:   return 1.0
+        case .opencode: return 0.95
+        case .commandcode: return 0.96
+        case .copilot: return 0.96
+        case .ollama: return 0.95
         case .third:  return 1.0
+        case .ollamaLocal: return 0.98
+        case .qwen, .gemma, .meta, .deepseek, .mistral: return 1.0
         }
     }
 
@@ -45,7 +71,14 @@ enum ProviderGlyph: String, Codable, Equatable {
         case .third:  return GlyphOutline.third
         case .cursor: return GlyphOutline.cursor
         case .antigravity: return GlyphOutline.antigravity
+        case .geminiSpark: return GlyphOutline.gemini
         case .glm:    return GlyphOutline.glm
+        case .qwen, .gemma, .meta, .deepseek, .mistral: return []
+        case .grok:   return GlyphOutline.grok
+        case .opencode: return GlyphOutline.opencode
+        case .commandcode: return GlyphOutline.commandcode
+        case .copilot: return GlyphOutline.copilot
+        case .ollama, .ollamaLocal: return GlyphOutline.ollama
         }
     }
 }

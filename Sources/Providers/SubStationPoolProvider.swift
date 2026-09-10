@@ -82,7 +82,7 @@ actor SubStationPoolProvider: UsageProvider {
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 return trimmed.isEmpty ? nil : trimmed
             }
-            .first ?? entry.id
+            .first ?? (PoolProviderKind(rawProvider: entry.provider) == .openai ? "Codex" : entry.id)
     }
 
     func fetchSnapshot() async throws -> ProviderSnapshot {

@@ -257,7 +257,7 @@ private struct CodexRateLimitUsage: Decodable {
         if let reached = limits.rateLimitReachedType {
             let reset = limits.primary?.resetsAt ?? limits.secondary?.resetsAt
             self.block = UsageBlock(
-                reason: CodexBridge.reason(forReachedType: reached),
+                reason: Self.reason(forReachedType: reached),
                 resetsAt: reset.map { Date(timeIntervalSince1970: $0) }
             )
         } else {
@@ -269,9 +269,22 @@ private struct CodexRateLimitUsage: Decodable {
         guard let window, let percent = window.usedPercent else { return nil }
         return LimitWindow(
             id: id,
-            label: CodexUsage.label(windowMinutes: window.windowDurationMins, fallback: id),
+            label: CodexUsage.label(windowSeconds: (window.windowDurationMins ?? 0) * 60, fallback: id),
             usedFraction: percent / 100,
             resetsAt: window.resetsAt.map { Date(timeIntervalSince1970: $0) }
         )
+    }
+
+    private static func reason(forReachedType type: String) -> String {
+        switch type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "primary":
+            return "Primary Codex limit reached"
+        case "secondary":
+            return "Secondary Codex limit reached"
+        case "both", "all":
+            return "Codex limits reached"
+        default:
+            return "Codex limit reached"
+        }
     }
 }

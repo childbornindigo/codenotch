@@ -56,6 +56,20 @@ final class AntigravityCredentialsTests: XCTestCase {
     func testGarbageIsRejectedRatherThanCrashing() {
         XCTAssertNil(AntigravityCredentials.decode(Data("not base64 at all".utf8)))
     }
+
+    func testCredentialsCarriesProjectAndEmail() {
+        let creds = AntigravityCredentials(
+            accessToken: "token-123",
+            expiresAt: Date().addingTimeInterval(3600),
+            authMethod: "consumer",
+            projectId: "aicode-consumers",
+            email: "user@example.com"
+        )
+        XCTAssertEqual(creds.accessToken, "token-123")
+        XCTAssertEqual(creds.projectId, "aicode-consumers")
+        XCTAssertEqual(creds.email, "user@example.com")
+        XCTAssertFalse(creds.isExpired)
+    }
 }
 
 final class AntigravityTierTests: XCTestCase {
@@ -122,6 +136,158 @@ final class AntigravityActivityTests: XCTestCase {
     }
 
     private let noon = ISO8601DateFormatter().date(from: "2026-08-31T12:00:00Z")!
+
+    /// A second install, so the roots can be tested the way they actually
+    /// occur: several directories, only one of them in use.
+    private func makeRoot() throws -> URL {
+        let url = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("antigravity-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+        return url
+    }
+
+    private func write(_ lines: [String], to root: URL, trajectory: String) throws {
+        let dir = root.appendingPathComponent("\(trajectory)/.system_generated/logs")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try lines.joined(separator: "\n")
+            .write(to: dir.appendingPathComponent("transcript.jsonl"),
+                   atomically: true, encoding: .utf8)
+    }
+
+    // MARK: - More than one install
+
+    /// The bug this fixes. Leaving a flavour of Antigravity behind leaves its
+    /// directory behind, so a machine that has run the IDE and moved to the CLI
+    /// has both — and reading only the first one found reported nothing while
+    /// the transcripts sat one directory over.
+    func testAnEmptyInstallBesideAUsedOneDoesNotHideIt() throws {
+        let empty = try makeRoot()
+        let used = try makeRoot()
+        try write([step("2026-08-31T09:00:00Z", source: "MODEL")], to: used, trajectory: "a")
+
+        XCTAssertEqual(AntigravityActivity.read(roots: [empty, used], now: noon).requestsToday, 1)
+    }
+
+    /// One person, one account, one number for the day.
+    func testTwoInstallsAddUp() throws {
+        let ide = try makeRoot()
+        let cli = try makeRoot()
+        try write([step("2026-08-31T09:00:00Z", source: "MODEL")], to: ide, trajectory: "a")
+        try write([step("2026-08-31T10:00:00Z", source: "MODEL"),
+                   step("2026-08-31T11:00:00Z", source: "MODEL")], to: cli, trajectory: "b")
+
+        XCTAssertEqual(AntigravityActivity.read(roots: [ide, cli], now: noon).requestsToday, 3)
+    }
+
+    func testTheNewestRequestWinsAcrossInstalls() throws {
+        let older = try makeRoot()
+        let newer = try makeRoot()
+        try write([step("2026-08-31T09:00:00Z", source: "MODEL")], to: older, trajectory: "a")
+        try write([step("2026-08-31T11:00:00Z", source: "MODEL")], to: newer, trajectory: "b")
+
+        XCTAssertEqual(AntigravityActivity.read(roots: [older, newer], now: noon).lastRequest,
+                       ISO8601DateFormatter().date(from: "2026-08-31T11:00:00Z"))
+    }
+
+    func testNoInstallsAtAllIsNotAnError() {
+        XCTAssertEqual(AntigravityActivity.read(roots: [], now: noon).requestsToday, 0)
+    }
+
+    /// The bug itself, at the point it was made: choosing between the
+    /// directories rather than reading all of them.
+    ///
+    /// All four exist on a machine that has run more than one flavour — nothing
+    /// removes the old one — so "the first that exists" is not a choice between
+    /// a real install and a missing one. It picked an empty directory while the
+    /// transcripts sat in the next.
+    func testEveryInstallsBrainIsFoundNotJustTheFirst() throws {
+        let home = try makeRoot()
+        let gemini = home.appendingPathComponent(".gemini")
+        for name in ["antigravity", "antigravity-backup", "antigravity-cli", "antigravity-ide"] {
+            try FileManager.default.createDirectory(
+                at: gemini.appendingPathComponent("\(name)/brain"),
+                withIntermediateDirectories: true
+            )
+        }
+        // Something else living under `.gemini` is not an Antigravity install.
+        try FileManager.default.createDirectory(
+            at: gemini.appendingPathComponent("history"), withIntermediateDirectories: true
+        )
+
+        let roots = AntigravityActivity.transcriptRoots(home: home)
+
+        XCTAssertEqual(roots.count, 4, "found \(roots.map(\.path))")
+        XCTAssertTrue(roots.allSatisfy { $0.lastPathComponent == "brain" })
+        XCTAssertTrue(roots.contains { $0.path.contains("antigravity-cli") })
+    }
+
+    /// A directory without a `brain` is not one to read from.
+    func testAnInstallWithNoBrainIsSkipped() throws {
+        let home = try makeRoot()
+        try FileManager.default.createDirectory(
+            at: home.appendingPathComponent(".gemini/antigravity-cli"),
+            withIntermediateDirectories: true
+        )
+
+        XCTAssertTrue(AntigravityActivity.transcriptRoots(home: home).isEmpty)
+    }
+
+    // MARK: - What the row is called
+
+    /// A bare `0` reads as the app having found nothing, which is also what the
+    /// wrong directory looked like. Saying when it was last used tells them
+    /// apart.
+    func testAQuietDayNamesTheLastTimeItWasUsed() throws {
+        try write([step("2026-08-28T09:00:00Z", source: "MODEL")], to: root, trajectory: "a")
+
+        XCTAssertEqual(AntigravityActivity.read(roots: [root], now: noon).label(now: noon),
+                       "Requests today · last used 3 days ago")
+    }
+
+    func testYesterdayIsNamedAsYesterday() throws {
+        try write([step("2026-08-30T09:00:00Z", source: "MODEL")], to: root, trajectory: "a")
+
+        XCTAssertEqual(AntigravityActivity.read(roots: [root], now: noon).label(now: noon),
+                       "Requests today · last used yesterday")
+    }
+
+    /// Counted in calendar days, like `requestsToday` itself. Measured in
+    /// elapsed hours instead, a late evening reads as "3 hr ago" rather than
+    /// yesterday, and the row's two halves disagree about what a day is.
+    ///
+    /// Built from the local calendar rather than from fixed UTC strings: which
+    /// calendar day an instant falls on is exactly what is under test, so a
+    /// literal `Z` timestamp would pass or fail on the machine's own timezone.
+    func testTheEveningBeforeIsStillYesterday() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .current
+        let earlyMorning = calendar.date(
+            from: DateComponents(year: 2026, month: 8, day: 31, hour: 1)
+        )!
+        let previousEvening = calendar.date(byAdding: .hour, value: -3, to: earlyMorning)!
+
+        let stamp = ISO8601DateFormatter().string(from: previousEvening)
+        try write([step(stamp, source: "MODEL")], to: root, trajectory: "a")
+
+        XCTAssertEqual(AntigravityActivity.read(roots: [root], now: earlyMorning)
+                           .label(now: earlyMorning),
+                       "Requests today · last used yesterday")
+    }
+
+    /// A day with work on it says nothing about recency — the count is the
+    /// answer, and the old wording is still the right one.
+    func testABusyDayKeepsThePlainLabel() throws {
+        try write([step("2026-08-31T09:00:00Z", source: "MODEL")], to: root, trajectory: "a")
+
+        XCTAssertEqual(AntigravityActivity.read(roots: [root], now: noon).label(now: noon),
+                       "Requests today · no limit published")
+    }
+
+    func testNothingEverRecordedKeepsThePlainLabel() {
+        XCTAssertEqual(AntigravityActivity.read(roots: [], now: noon).label(now: noon),
+                       "Requests today · no limit published")
+    }
 
     /// The real transcript interleaves user input and system checkpoints with
     /// model answers. Counting those would inflate the figure with work the
@@ -203,6 +369,78 @@ final class AntigravityQuotaTests: XCTestCase {
         XCTAssertEqual(windows.count, 1)
         XCTAssertEqual(windows.first?.usedFraction ?? 0, 0.25, accuracy: 0.0001)
         XCTAssertEqual(windows.first?.label, "Daily")
+    }
+
+    func testItParsesDirectCloudCodeRetrieveUserQuotaBuckets() throws {
+        let now = Date(timeIntervalSince1970: 1788900000)
+        let body = Data("""
+        {
+          "buckets": [
+            {
+              "tokenType": "WTUS",
+              "modelId": "claude-sonnet-4-6",
+              "remainingFraction": 0.75,
+              "resetTime": "2026-09-09T10:39:57Z"
+            },
+            {
+              "tokenType": "WTUS",
+              "modelId": "claude-opus-4-6-thinking",
+              "remainingFraction": 0.85,
+              "resetTime": "2026-09-16T18:00:12Z"
+            },
+            {
+              "tokenType": "WTUS",
+              "modelId": "gemini-3.7-flash-tiered",
+              "remainingFraction": 0.90,
+              "resetTime": "2026-09-09T10:39:57Z"
+            },
+            {
+              "tokenType": "WTUS",
+              "modelId": "gemini-2.5-pro",
+              "remainingFraction": 0.80,
+              "resetTime": "2026-09-16T10:39:57Z"
+            }
+          ]
+        }
+        """.utf8)
+        let windows = AntigravityProvider.windows(in: body, now: now)
+        XCTAssertEqual(windows.count, 4)
+
+        let geminiHourly = try XCTUnwrap(windows.first(where: { $0.id == "gemini-hourly" }))
+        XCTAssertEqual(geminiHourly.group, "Gemini Models")
+        XCTAssertEqual(geminiHourly.label, "5-hour Limit")
+        XCTAssertEqual(geminiHourly.usedFraction ?? 0, 0.10, accuracy: 0.0001)
+
+        let geminiWeekly = try XCTUnwrap(windows.first(where: { $0.id == "gemini-weekly" }))
+        XCTAssertEqual(geminiWeekly.group, "Gemini Models")
+        XCTAssertEqual(geminiWeekly.label, "Weekly Limit")
+        XCTAssertEqual(geminiWeekly.usedFraction ?? 0, 0.20, accuracy: 0.0001)
+
+        let thirdPartyHourly = try XCTUnwrap(windows.first(where: { $0.id == "3p-hourly" }))
+        XCTAssertEqual(thirdPartyHourly.group, "Claude and GPT models")
+        XCTAssertEqual(thirdPartyHourly.label, "5-hour Limit")
+        XCTAssertEqual(thirdPartyHourly.usedFraction ?? 0, 0.25, accuracy: 0.0001)
+
+        let thirdPartyWeekly = try XCTUnwrap(windows.first(where: { $0.id == "3p-weekly" }))
+        XCTAssertEqual(thirdPartyWeekly.group, "Claude and GPT models")
+        XCTAssertEqual(thirdPartyWeekly.label, "Weekly Limit")
+        XCTAssertEqual(thirdPartyWeekly.usedFraction ?? 0, 0.15, accuracy: 0.0001)
+    }
+
+    func testDirectCloudCodeIgnoresInvalidFractions() {
+        let body = Data("""
+        {
+          "buckets": [
+            {"modelId": "gemini-bad-over", "remainingFraction": 1.5},
+            {"modelId": "gemini-bad-under", "remainingFraction": -0.1},
+            {"modelId": "gemini-3.7-flash", "remainingFraction": 0.4}
+          ]
+        }
+        """.utf8)
+        let windows = AntigravityProvider.windows(in: body)
+        XCTAssertEqual(windows.count, 1)
+        XCTAssertEqual(windows.first?.id, "gemini-hourly")
+        XCTAssertEqual(windows.first?.usedFraction ?? 0, 0.6, accuracy: 0.0001)
     }
 
     /// Cursor's free plan reports an included limit of zero, and dividing by it
@@ -298,7 +536,9 @@ final class AntigravityBridgeTests: XCTestCase {
         XCTAssertEqual(windows.count, 2)
         XCTAssertEqual(windows[0].id, "gemini-weekly")
         XCTAssertEqual(windows[0].usedFraction ?? 0, 1 - 0.96262, accuracy: 0.00001)
-        XCTAssertEqual(windows[0].label, "Gemini Models")
+        XCTAssertEqual(windows[0].label, "Weekly Limit")
+        XCTAssertEqual(windows[0].group, "Gemini Models")
+        XCTAssertEqual(windows[0].duration, 7 * 86400)
     }
 
     /// A full bucket is 0% used, not "no reading".
@@ -351,6 +591,63 @@ final class AntigravityBridgeTests: XCTestCase {
     func testNoPortMeansNoEndpoint() {
         let table = "1 language_server --csrf_token abc"
         XCTAssertNil(AntigravityBridge.discover(processTable: table, listeningPorts: { _ in [] }))
+    }
+
+    // MARK: - The CLI is an install too
+
+    /// Antigravity ships a CLI as well as an IDE, and it serves the same RPC.
+    /// Looking only for `language_server --csrf_token` meant someone who uses
+    /// `agy` and never installs the IDE got the counted-requests fallback while
+    /// a real quota was being served on loopback the whole time.
+    func testTheCLIIsFoundAndAsksForNoToken() throws {
+        let table = """
+        1 /sbin/launchd
+        34221 agy
+        """
+        let endpoint = try XCTUnwrap(
+            AntigravityBridge.discover(processTable: table, listeningPorts: { pid in
+                XCTAssertEqual(pid, 34221)
+                return [54166, 54167]
+            })
+        )
+
+        XCTAssertNil(endpoint.csrfToken, "the CLI serves this without one")
+        XCTAssertEqual(endpoint.ports, [54166, 54167])
+    }
+
+    func testTheCLIIsFoundByItsFullPathToo() throws {
+        let table = "700 /Users/someone/.local/bin/agy"
+        let endpoint = try XCTUnwrap(
+            AntigravityBridge.discover(processTable: table, listeningPorts: { _ in [9000] })
+        )
+
+        XCTAssertNil(endpoint.csrfToken)
+    }
+
+    /// The IDE keeps its place: it is the one that needs the token, and sending
+    /// none to it is the one way to be refused.
+    func testTheIDEWinsWhenBothAreRunning() throws {
+        let table = """
+        29283 /Applications/Antigravity.app/Contents/Resources/bin/language_server --csrf_token abc
+        34221 agy
+        """
+        let endpoint = try XCTUnwrap(
+            AntigravityBridge.discover(processTable: table, listeningPorts: { _ in [1] })
+        )
+
+        XCTAssertEqual(endpoint.csrfToken, "abc")
+    }
+
+    /// "agy" is three letters and turns up inside real words and real paths, so
+    /// the executable's own name is what is matched — not the line.
+    func testSomethingElseWithAgyInItIsNotTheCLI() {
+        for command in ["/opt/legacy/bin/server", "/usr/bin/agyllomerate", "500 imagy-daemon"] {
+            XCTAssertNil(
+                AntigravityBridge.discover(processTable: "500 \(command)",
+                                           listeningPorts: { _ in [1] }),
+                "\(command) was taken for the Antigravity CLI"
+            )
+        }
     }
 
     func testItParsesPortsFromLSOF() {
@@ -421,15 +718,20 @@ final class CredentialCacheTests: XCTestCase {
         XCTAssertEqual(reads, 2, "it never looked again at all")
     }
 
-    /// One refusal must not become a refusal a minute. macOS said no; asking
-    /// again on the next tick is what the user experiences as "it keeps asking
-    /// even though I chose Always Allow".
+    /// One refusal must not become a refusal a minute — *when it is a real
+    /// one*. `isPermanentFailure` is what says so: without it, this same
+    /// `Denied` would default to being retried after `retryAfterFailure`,
+    /// exactly like the dark-wake case below. The distinction is real macOS
+    /// UI (`errSecAuthFailed`/`errSecUserCanceled`/`errSecInteractionNotAllowed`)
+    /// saying no, and asking again on the next tick is what the user
+    /// experiences as "it keeps asking even though I chose Always Allow".
     func testARefusalIsNeverRetriedWhileTheItemIsUnchanged() {
         struct Denied: Error {}
         var reads = 0
         var clock = Date(timeIntervalSince1970: 0)
         var stamp = Date(timeIntervalSince1970: 1_000)
-        let cache = CredentialCache<Token>(now: { clock }) { $0.expired }
+        let cache = CredentialCache<Token>(now: { clock }, isPermanentFailure: { $0 is Denied },
+                                           isExpired: { $0.expired })
 
         // A good read first, so there is something to fall back on.
         _ = try? cache.value(itemModifiedAt: { stamp }) { reads += 1; return Token(expired: true) }
@@ -522,6 +824,91 @@ final class CredentialCacheTests: XCTestCase {
         _ = try? cache.value { () -> Token in reads += 1; throw Nope() }
         XCTAssertEqual(reads, 2, "it never looked again at all")
     }
+
+    // MARK: - Transient failures: dark wake, and anything else unclassified
+
+    /// The bug this section exists to pin down. `errSecInDarkWake` — macOS
+    /// refusing a keychain read because the Mac is in a brief low-power wake
+    /// with no UI possible — used to be cached exactly like a permanent
+    /// refusal, for as long as the item's `mdat` stayed the same. Nothing
+    /// touches the item again once it holds a valid token, so on a real
+    /// machine one unlucky read landed during dark wake and every read for
+    /// the next three hours replayed that single failure — the notch said
+    /// "Sign in to Claude Code" long after the saved login was fine again,
+    /// because nothing here ever asked macOS a second time.
+    ///
+    /// An error with no `isPermanentFailure` classifier — the default, and
+    /// what `errSecInDarkWake` gets, since it says nothing about the
+    /// credential itself — is retried after `retryAfterFailure` even while
+    /// `mdat` has not moved, which a permanent refusal (above) never is.
+    func testATransientFailureIsRetriedAfterTheWindowEvenWithTheSameMdat() {
+        struct DarkWake: Error {}
+        var reads = 0
+        var clock = Date(timeIntervalSince1970: 0)
+        let stamp = Date(timeIntervalSince1970: 1_000)
+        let cache = CredentialCache<Token>(now: { clock }, isExpired: { $0.expired })
+
+        _ = try? cache.value(itemModifiedAt: { stamp }) { () -> Token in
+            reads += 1; throw DarkWake()
+        }
+        XCTAssertEqual(reads, 1)
+
+        // Before the window: the same failure, without asking macOS again.
+        clock.addTimeInterval(4 * 60 + 59)
+        XCTAssertThrowsError(try cache.value(itemModifiedAt: { stamp }) { () -> Token in
+            reads += 1; throw DarkWake()
+        }) { XCTAssertTrue($0 is DarkWake) }
+        XCTAssertEqual(reads, 1, "still cached — the window has not passed yet")
+
+        // Past it, `mdat` still exactly the same: this is the fix. The old
+        // logic only ever asked "did the item change".
+        clock.addTimeInterval(2)
+        let recovered = try? cache.value(itemModifiedAt: { stamp }) {
+            reads += 1; return Token(expired: false)
+        }
+        XCTAssertNotNil(recovered, "the window passing must trigger a real retry")
+        XCTAssertEqual(reads, 2)
+    }
+
+    /// A repeated transient failure still respects the backoff — the fix is
+    /// "eventually retry", not "retry on every call".
+    func testARepeatedTransientFailureStillBacksOff() {
+        struct DarkWake: Error {}
+        var reads = 0
+        var clock = Date(timeIntervalSince1970: 0)
+        let stamp = Date(timeIntervalSince1970: 1_000)
+        let cache = CredentialCache<Token>(now: { clock }, isExpired: { $0.expired })
+
+        for _ in 0..<20 {
+            _ = try? cache.value(itemModifiedAt: { stamp }) { () -> Token in
+                reads += 1; throw DarkWake()
+            }
+            clock.addTimeInterval(10)
+        }
+        // 200s in 10s steps, all inside the 300s default window.
+        XCTAssertEqual(reads, 1, "hammering the cache must not hammer the keychain")
+    }
+
+    /// A rotation is picked up immediately even behind a transient failure —
+    /// the same guarantee `testARotationIsStillWorthAskingForAfterARefusal`
+    /// gives a permanent one, so a real renewal is never made to wait out a
+    /// backoff that exists for the opposite case.
+    func testARotationIsPickedUpImmediatelyAfterATransientFailure() {
+        struct DarkWake: Error {}
+        var reads = 0
+        var stamp = Date(timeIntervalSince1970: 1_000)
+        let cache = CredentialCache<Token>(isExpired: { $0.expired })
+
+        _ = try? cache.value(itemModifiedAt: { stamp }) { () -> Token in
+            reads += 1; throw DarkWake()
+        }
+        stamp = Date(timeIntervalSince1970: 2_000)   // renewed moments later
+        let renewed = try? cache.value(itemModifiedAt: { stamp }) {
+            reads += 1; return Token(expired: false)
+        }
+        XCTAssertNotNil(renewed)
+        XCTAssertEqual(reads, 2, "a real renewal must not wait out a backoff that exists for a different reason")
+    }
 }
 
 /// Antigravity had no activity monitor at all, so its ring never showed the
@@ -542,11 +929,11 @@ final class AntigravityActivityMonitorTests: XCTestCase {
     }
 
     @discardableResult
-    private func transcript(_ name: String, modified: Date) throws -> URL {
+    private func transcript(_ name: String, modified: Date, content: String = "{\"type\": \"USER_INPUT\"}") throws -> URL {
         let dir = root.appendingPathComponent("\(name)/.system_generated/logs")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let file = dir.appendingPathComponent("transcript.jsonl")
-        try "{}".write(to: file, atomically: true, encoding: .utf8)
+        try content.write(to: file, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.modificationDate: modified],
                                               ofItemAtPath: file.path)
         return file
@@ -573,6 +960,21 @@ final class AntigravityActivityMonitorTests: XCTestCase {
         let sessions = AntigravityActivityMonitor.read(root: root, staleAfter: 45)
         XCTAssertEqual(sessions.count, 1)
         XCTAssertEqual(sessions.first?.id, "antigravity.live")
+    }
+
+    func testAnIdleTranscriptIsCleanedUpQuickly() throws {
+        try transcript("idle", modified: Date().addingTimeInterval(-10), content: "{\"type\": \"PLANNER_RESPONSE\"}")
+        let sessions = AntigravityActivityMonitor.read(root: root, staleAfter: 45)
+        XCTAssertTrue(sessions.isEmpty)
+    }
+
+    func testAWaitingTranscriptPersists() throws {
+        let waitingJSON = "{\"type\": \"PLANNER_RESPONSE\", \"tool_calls\": [{\"name\": \"ask_question\"}]}"
+        try transcript("waiting", modified: Date().addingTimeInterval(-600), content: waitingJSON)
+        let sessions = AntigravityActivityMonitor.read(root: root, staleAfter: 45)
+        XCTAssertEqual(sessions.count, 1)
+        XCTAssertEqual(sessions.first?.state, .waiting)
+        XCTAssertEqual(sessions.first?.detail, "Question")
     }
 
     func testNoTranscriptsIsQuietRatherThanAnError() {
@@ -623,6 +1025,7 @@ final class FirstRunCopyTests: XCTestCase {
                             signOut: { _ in }, signIn: { _ in true },
                             switchAccount: { _ in true },
                             retry: { _ in },
+                            resetPosition: {},
                             updater: Updater())
     }
 
@@ -798,6 +1201,98 @@ final class MenuBarIconTests: XCTestCase {
     }
 }
 
+/// The menu bar menu when the notch is hidden: the same readings as the
+/// tooltips, or Hide is a one-way door to numbers you can no longer see.
+@MainActor
+final class StatusMenuTests: XCTestCase {
+    private let now = Date(timeIntervalSince1970: 1_788_000_000)
+
+    private func snapshot(
+        id: String = "codex", name: String = "Codex",
+        status: ProviderStatus = .ok,
+        windows: [LimitWindow] = [],
+        headlineID: String? = nil,
+        block: UsageBlock? = nil
+    ) -> ProviderSnapshot {
+        ProviderSnapshot(id: id, displayName: name, glyph: .openai,
+                         fidelity: .official, status: status,
+                         windows: windows, headlineID: headlineID, block: block)
+    }
+
+    /// One window reads as one line with the same three facts the tooltip
+    /// spreads over three lines: label, percentage, reset.
+    func testAWindowReadsAsOneLineWithLabelSummaryAndReset() {
+        let line = StatusItemController.windowLine(
+            for: LimitWindow(id: "primary", label: "5h limit", usedFraction: 0.08,
+                             resetsAt: now.addingTimeInterval(51 * 60)),
+            now: now)
+        XCTAssertTrue(line.contains("5h limit"), line)
+        XCTAssertTrue(line.contains("8% Used · 92% left"), line)
+        XCTAssertTrue(line.contains("Resets in 51 min"), line)
+    }
+
+    /// A window with no reset says so by saying nothing — never invented.
+    func testAWindowWithoutAResetOmitsIt() {
+        let line = StatusItemController.windowLine(
+            for: LimitWindow(id: "primary", label: "5h limit", usedFraction: 0.08),
+            now: now)
+        XCTAssertTrue(line.contains("5h limit"), line)
+        XCTAssertFalse(line.contains("Resets"), line)
+    }
+
+    /// The blocked line leads, because it changes what you can do next while
+    /// the percentage beside it still reads comfortable.
+    func testABlockLeadsTheDetails() {
+        let details = StatusItemController.detailLines(for: snapshot(
+            status: .ok,
+            windows: [LimitWindow(id: "primary", label: "5h limit", usedFraction: 0.16)],
+            block: UsageBlock(reason: "Paused", resetsAt: now.addingTimeInterval(90 * 60))
+        ), now: now)
+        XCTAssertEqual(details.count, 2)
+        XCTAssertTrue(details[0].hasPrefix("Paused until "), details[0])
+        XCTAssertTrue(details[1].contains("5h limit"), details[1])
+    }
+
+    /// Nothing metered reads as the tooltip's own status message, not blank.
+    func testNoWindowsReadsAsTheStatusMessage() {
+        let details = StatusItemController.detailLines(
+            for: snapshot(status: .needsAuth), now: now)
+        XCTAssertEqual(details, ["Sign in to Codex to read your usage"])
+    }
+
+    /// The header carries the headline figure and the reading's age — the same
+    /// pair the tooltip header shows.
+    func testTheMenuListsEveryProviderWithRefreshAndSettings() {
+        let controller = StatusItemController(onOpenSettings: {})
+        controller.snapshots = [snapshot(
+            status: .stale(since: now.addingTimeInterval(-(20 * 3600 + 21 * 60))),
+            windows: [LimitWindow(id: "secondary", label: "Weekly limit",
+                                   usedFraction: 0.29,
+                                   resetsAt: now.addingTimeInterval(3600))],
+            headlineID: "secondary")]
+        let menu = NSMenu()
+        controller.rebuild(menu: menu, now: now)
+        let titles = menu.items.map(\.title)
+        XCTAssertTrue(titles[0].contains("Codex — 29%"), titles[0])
+        XCTAssertTrue(titles[0].contains("20 hr 21 min ago"), titles[0])
+        XCTAssertTrue(titles[1].contains("Weekly limit"), titles[1])
+        XCTAssertTrue(titles[1].contains("29% Used · 71% left"), titles[1])
+        XCTAssertTrue(titles.contains("Refresh all"))
+        XCTAssertTrue(titles.contains("Settings…"))
+        XCTAssertTrue(titles.contains("Quit Codenotch"))
+        // The header re-reads its own provider.
+        XCTAssertEqual(menu.items[0].representedObject as? String, "codex")
+    }
+
+    /// With no readings yet the menu says so instead of showing an empty list.
+    func testAnEmptyMenuSaysItIsWaiting() {
+        let controller = StatusItemController(onOpenSettings: {})
+        let menu = NSMenu()
+        controller.rebuild(menu: menu, now: now)
+        XCTAssertTrue(menu.items[0].title.contains("Waiting for the first reading"))
+    }
+}
+
 
 
 /// Declining the keychain prompt is easy to do by reflex. Until now it was
@@ -817,6 +1312,41 @@ final class KeychainRefusalTests: XCTestCase {
     /// A missing item genuinely does mean nobody has signed in.
     func testAMissingItemIsStillTreatedAsSignedOut() {
         XCTAssertFalse(ClaudeCredentials.wasRefused(errSecItemNotFound))
+    }
+
+    /// The reported case: a Mac just woken from a long sleep answers -25320,
+    /// "in dark wake, no UI possible" — a read the account had nothing to do
+    /// with. This is not a refusal (nothing was denied) and not "signed out"
+    /// either, so it must land in neither bucket.
+    func testADarkWakeIsNeitherARefusalNorSignedOut() {
+        let darkWake: OSStatus = -25320
+        XCTAssertTrue(ClaudeCredentials.wasTransient(darkWake))
+        XCTAssertFalse(ClaudeCredentials.wasRefused(darkWake),
+                       "a transient status was also claimed as a refusal")
+    }
+
+    /// The three real refusals, and "not found", must never be swept into the
+    /// transient bucket — that would let a genuine refusal or sign-out through
+    /// with the archive wrongly preserved.
+    func testOnlyTheDarkWakeStatusIsTransient() {
+        for status in [errSecAuthFailed, errSecUserCanceled,
+                       errSecInteractionNotAllowed, errSecItemNotFound] {
+            XCTAssertFalse(ClaudeCredentials.wasTransient(status))
+        }
+    }
+
+    /// The end-to-end reason this matters: a dark-wake failure must not wipe
+    /// the archive the way a real sign-out does. `.credentialExpired` already
+    /// ages a reading rather than discarding it — reusing it for this case is
+    /// what makes a dark-wake blip say "dated" instead of "waiting for the
+    /// first reading" with the number gone.
+    func testTheTransientStatusPreservesHistoryEndToEnd() {
+        let status = UsageStore.statusForTesting(UsageProviderError.credentialExpired)
+        XCTAssertFalse(UsageStore.supersedesHistory(status),
+                       "a dark-wake blip would wipe the archive like a real sign-out")
+        guard case .stale = status else {
+            return XCTFail("expected a dated reading, got \(status)")
+        }
     }
 
     func testTheStatusSaysWhatHappenedAndWhatToDo() {
@@ -899,8 +1429,8 @@ final class ReauthorizeTests: XCTestCase {
     }
 }
 
-/// Only two providers keep a credential in the keychain; the others read files
-/// and can never raise a prompt.
+/// Claude, Antigravity and cursor-agent keep a credential in the keychain;
+/// Codex still reads a file and can never raise a prompt.
 final class KeychainProviderTests: XCTestCase {
     private func summary(_ id: String) -> ProviderSummary {
         ProviderSummary(id: id, name: id, glyph: .claude, account: nil,
@@ -911,7 +1441,8 @@ final class KeychainProviderTests: XCTestCase {
         XCTAssertTrue(summary("claude").usesKeychain)
         XCTAssertTrue(summary("claude-work").usesKeychain, "every profile's token is a keychain item")
         XCTAssertTrue(summary("gemini").usesKeychain)
-        XCTAssertFalse(summary("cursor").usesKeychain, "Cursor reads a file, not the keychain")
+        XCTAssertTrue(summary("cursor").usesKeychain,
+                      "cursor-agent files its JWT in the keychain")
         XCTAssertFalse(summary("codex").usesKeychain, "Codex reads a file, not the keychain")
     }
 }
@@ -997,4 +1528,113 @@ final class KeychainDuplicateTests: XCTestCase {
         ])
         XCTAssertEqual(winner?.persistentRef, Data("usable".utf8))
     }
+}
+
+/// Which source Antigravity's ring is drawn from, and in what order.
+///
+/// The language server holds the credential and the client identity already,
+/// so it needs nothing from the keychain. Asking it third — after a keychain
+/// read and a round trip to Google — meant that dismissing the keychain prompt
+/// produced an empty ring while the server that would have answered sat running
+/// on the same machine, never asked.
+final class AntigravitySourceOrderTests: XCTestCase {
+
+    override func tearDown() {
+        GoogleStub.reset()
+        super.tearDown()
+    }
+
+    /// The whole point: a language server that answers ends the fetch before
+    /// anything is asked of macOS or of Google.
+    ///
+    /// The request count is the assertion that carries it. `:loadCodeAssist` is
+    /// sent immediately after the credential is read, so zero requests means
+    /// the credential was never read either — which is not otherwise
+    /// observable, the keychain read being a static call with nothing to
+    /// substitute.
+    func testAnAnsweringBridgeEndsTheFetchBeforeTheKeychain() async throws {
+        let windows = [LimitWindow(id: "gemini-weekly", label: "Weekly", usedFraction: 0.2)]
+        let provider = AntigravityProvider(session: GoogleStub.session(),
+                                           localQuota: { windows })
+
+        let snapshot = try await provider.fetchSnapshot()
+
+        XCTAssertEqual(snapshot.windows.map(\.id), ["gemini-weekly"])
+        XCTAssertEqual(snapshot.fidelity, .official)
+        XCTAssertEqual(GoogleStub.requestCount, 0,
+                       "Google was called even though the language server answered")
+    }
+
+    /// Once the server has answered, its going away means Antigravity was
+    /// closed — keep the last reading dated rather than going back to the
+    /// keychain for a number the token cannot produce anyway.
+    func testOnceBridgedItDoesNotFallBackToTheToken() async throws {
+        let answers = Answers([[LimitWindow(id: "gemini-weekly", label: "Weekly", usedFraction: 0.2)], nil])
+        let provider = AntigravityProvider(session: GoogleStub.session(),
+                                           localQuota: { answers.next() })
+
+        _ = try await provider.fetchSnapshot()
+        GoogleStub.reset()
+
+        do {
+            _ = try await provider.fetchSnapshot()
+            XCTFail("expected credentialExpired")
+        } catch UsageProviderError.credentialExpired {
+            XCTAssertEqual(GoogleStub.requestCount, 0,
+                           "it went back to the token after the bridge had answered once")
+        } catch {
+            XCTFail("expected credentialExpired, got \(error)")
+        }
+    }
+}
+
+/// Hands out canned bridge answers in order, so one test can watch Antigravity
+/// answer and then go away.
+private final class Answers: @unchecked Sendable {
+    private let lock = NSLock()
+    private var queued: [[LimitWindow]?]
+
+    init(_ queued: [[LimitWindow]?]) { self.queued = queued }
+
+    func next() -> [LimitWindow]? {
+        lock.lock(); defer { lock.unlock() }
+        return queued.isEmpty ? nil : queued.removeFirst()
+    }
+}
+
+/// Counts what actually reached Google. Nothing should, while the language
+/// server is answering.
+private final class GoogleStub: URLProtocol {
+    private static let lock = NSLock()
+    private static var served = 0
+
+    static func reset() {
+        lock.lock(); served = 0; lock.unlock()
+    }
+
+    static var requestCount: Int {
+        lock.lock(); defer { lock.unlock() }
+        return served
+    }
+
+    static func session() -> URLSession {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [GoogleStub.self]
+        return URLSession(configuration: configuration)
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        Self.lock.lock(); Self.served += 1; Self.lock.unlock()
+        // 403 is what a personal account genuinely gets here, and it ends the
+        // fetch without another round trip.
+        let response = HTTPURLResponse(url: request.url!, statusCode: 403,
+                                       httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }

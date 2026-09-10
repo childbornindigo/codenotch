@@ -22,9 +22,10 @@ final class SubStationPoolProviderTests: XCTestCase {
             entry(id: "label", provider: "anthropic", label: "Label"),
             entry(id: "name", provider: "anthropic", name: "Name"),
             entry(id: "fallback", provider: "anthropic"),
+            entry(id: "chatgpt-pro-2", provider: "openai"),
         ]))
 
-        XCTAssertEqual(providers.map(\.displayName), ["Display", "Label", "Name", "fallback"])
+        XCTAssertEqual(providers.map(\.displayName), ["Display", "Label", "Name", "fallback", "Codex"])
     }
 
     func testUnknownFutureProviderIDStillGetsARing() {
@@ -134,6 +135,7 @@ final class SubStationPoolProviderTests: XCTestCase {
                 StubProvider(id: "claude", displayName: "Claude", glyph: .claude),
                 StubProvider(id: "claude-work", displayName: "Claude work", glyph: .claude),
                 StubProvider(id: "codex", displayName: "Codex", glyph: .openai),
+                StubProvider(id: "codex-work", displayName: "Codex work", glyph: .openai),
                 StubProvider(id: "cursor", displayName: "Cursor", glyph: .cursor),
             ],
             subStationProviders: pool
