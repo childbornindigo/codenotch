@@ -59,12 +59,18 @@ actor SubStationPoolProvider: UsageProvider {
     private static let displayNames: [String: String] = [
         "acct-main-oauth": "Claude (main)",
         "acct2-dsskerritt11": "Claude (dsskerritt11)",
+        "acct3-claude-oauth-0e6c421f": "Claude (new account)",
     ]
 
     static func loadAll() async -> [SubStationPoolProvider] {
         guard let response = try? await RHStatusEndpoint.fetch() else { return [] }
+        return providers(from: response)
+    }
+
+    static func providers(from response: RHStatusEndpoint.Response) -> [SubStationPoolProvider] {
         return response.pool.compactMap { entry in
             guard !hiddenEntryIDs.contains(entry.id) else { return nil }
+            guard entry.provider == nil || entry.provider == "anthropic" else { return nil }
             let name = displayNames[entry.id] ?? entry.id
             return SubStationPoolProvider(entryID: entry.id, displayName: name)
         }

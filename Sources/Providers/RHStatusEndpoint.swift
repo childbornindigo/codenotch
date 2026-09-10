@@ -24,6 +24,7 @@ enum RHStatusEndpoint {
 
     struct PoolEntry: Decodable {
         let id: String
+        let provider: String?
         let status: String
         let usage: UsageResponse?
         let retryAfterSeconds: Double?
