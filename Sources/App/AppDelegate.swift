@@ -81,19 +81,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // it drew every provider from the archive and only dropped the
             // switched-off ones once the binding below delivered.
             Log.usage.info("claude profiles: \(self.claudeProfiles.map(\.displayPath).joined(separator: ", "), privacy: .public)")
-            let substationProviders = await SubStationPoolProvider.loadAll()
-            // The Claude rings come only from the SubStation pool (main and
-            // dsskerritt11), not the local `~/.claude` login: this MacBook is
-            // not signed into Claude Code itself, so a local ClaudeOAuthProvider
-            // only ever drew an unlabeled "Claude" ring that could not load.
-            // The pool's own rings are the two accounts, each labeled.
+            var localProviders: [any UsageProvider] = [CursorLocalProvider(), CodexLocalProvider(),
+                                                       AntigravityProvider(), GLMProvider()]
+            localProviders.append(contentsOf: claudeProfiles.map { ClaudeOAuthProvider(profile: $0) })
+            let initialStatus = try? await RHStatusEndpoint.fetch()
+            let initialSubStationProviders = initialStatus
+                .map { SubStationPoolProvider.providers(from: $0) } ?? []
+            let mergedProviders = { (substationProviders: [SubStationPoolProvider]) -> [any UsageProvider] in
+                SubStationFrontendInventory.merged(
+                    localProviders: localProviders,
+                    subStationProviders: substationProviders,
+                    webProviders: webProviders
+                )
+            }
             let store = UsageStore(
-                providers: [CursorLocalProvider(), CodexLocalProvider(), AntigravityProvider(),
-                            GLMProvider()]
-                    + substationProviders
-                    + [RightHandFleetProvider()]
-                    + webProviders,
-                disconnected: preferences.disconnectedProviders
+                providers: mergedProviders(initialSubStationProviders),
+                disconnected: preferences.disconnectedProviders,
+                providerInventory: {
+                    guard let status = try? await RHStatusEndpoint.fetch() else { return nil }
+                    return mergedProviders(SubStationPoolProvider.providers(from: status))
+                }
             )
 
             // The stored edge goes in before the panel is ever put up. The

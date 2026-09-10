@@ -1,22 +1,22 @@
 import Foundation
 import os
 
-/// One ring per Anthropic account SubStation rotates requests through.
+/// One ring per account SubStation rotates requests through.
 ///
-/// Reads the same usage numbers `ClaudeOAuthProvider` reads — the numbers are
-/// still Anthropic's, so this is `.official` too — but by way of the mini's
-/// own `RHStatusEndpoint` rather than a direct fetch: this app's only real
+/// Usage comes by way of the mini's sanitized `RHStatusEndpoint`: this app's
 /// deployment target is Dee's MacBook, and the token pool / rotation-health
-/// files this provider is modeled on only exist on the mini. See
-/// `SUBSTATION-PROVIDER-PLAN.md` for the shape this was designed against.
+/// files this provider is modeled on only exist on the mini. The pool decides
+/// which accounts exist and what safe labels they carry; Codenotch reflects
+/// that inventory rather than baking account names into the app.
 actor SubStationPoolProvider: UsageProvider {
     nonisolated let id: String
     nonisolated let displayName: String
-    nonisolated let glyph = ProviderGlyph.claude
+    nonisolated let glyph: ProviderGlyph
+    nonisolated let poolProviderKind: PoolProviderKind
 
-    /// The pool entry's own `id` (e.g. `"acct2-dsskerritt11"`) — distinct from
-    /// `id`, which is namespaced so it can never collide with the
-    /// keychain-backed `"claude"` provider if both are shown at once.
+    /// The pool entry's own id — distinct from `id`, which is namespaced so it
+    /// can never collide with the keychain-backed local providers if both are
+    /// shown at once.
     private let entryID: String
 
     private let session: URLSession
@@ -30,50 +30,59 @@ actor SubStationPoolProvider: UsageProvider {
     private var retryNoEarlierThan: Date?
 
     init(entryID: String,
+         providerKind: PoolProviderKind,
          displayName: String,
          session: URLSession = .shared,
          archive: UsageArchive = UsageArchive()) {
         self.entryID = entryID
+        self.poolProviderKind = providerKind
         self.id = "substation-\(entryID)"
         self.displayName = displayName
+        self.glyph = providerKind.glyph
         self.session = session
         self.archive = archive
         self.retryNoEarlierThan = archive.loadBackoffUntil(providerID: self.id)
     }
 
-    /// One instance per `anthropic` entry in the status endpoint's `pool` —
-    /// the same shape `ClaudeOAuthProvider` uses for multiple `ClaudeProfile`s.
+    init(entry: RHStatusEndpoint.PoolEntry,
+         session: URLSession = .shared,
+         archive: UsageArchive = UsageArchive()) {
+        let providerKind = PoolProviderKind(rawProvider: entry.provider)
+        let displayName = Self.displayName(for: entry)
+        self.entryID = entry.id
+        self.poolProviderKind = providerKind
+        self.id = "substation-\(entry.id)"
+        self.displayName = displayName
+        self.glyph = providerKind.glyph
+        self.session = session
+        self.archive = archive
+        self.retryNoEarlierThan = archive.loadBackoffUntil(providerID: self.id)
+    }
+
+    /// One instance per entry in the status endpoint's `pool`.
     /// This now needs the network (the token pool it used to enumerate
     /// locally lives only on the mini), so this is `async`; see the call site
     /// in `AppDelegate.swift`. A missing `~/.rh-status-token` or an
     /// unreachable endpoint yields no providers rather than throwing — the
     /// same "nothing to show yet" the rest of this app treats as normal
     /// rather than fatal.
-    /// Pool entry ids the notch does not surface. `acct-cc-oauth` is a dead
-    /// Claude Code setup token with no org access; it is left in the pool but
-    /// not shown as a ring.
-    private static let hiddenEntryIDs: Set<String> = ["acct-cc-oauth"]
-
-    /// Human labels for the accounts, keyed by pool entry id. An unmapped id
-    /// falls back to its raw id so a newly added account still shows.
-    private static let displayNames: [String: String] = [
-        "acct-main-oauth": "Claude (main)",
-        "acct2-dsskerritt11": "Claude (dsskerritt11)",
-        "acct3-claude-oauth-0e6c421f": "Claude (new account)",
-    ]
-
     static func loadAll() async -> [SubStationPoolProvider] {
         guard let response = try? await RHStatusEndpoint.fetch() else { return [] }
         return providers(from: response)
     }
 
     static func providers(from response: RHStatusEndpoint.Response) -> [SubStationPoolProvider] {
-        return response.pool.compactMap { entry in
-            guard !hiddenEntryIDs.contains(entry.id) else { return nil }
-            guard entry.provider == nil || entry.provider == "anthropic" else { return nil }
-            let name = displayNames[entry.id] ?? entry.id
-            return SubStationPoolProvider(entryID: entry.id, displayName: name)
-        }
+        response.pool.map { SubStationPoolProvider(entry: $0) }
+    }
+
+    static func displayName(for entry: RHStatusEndpoint.PoolEntry) -> String {
+        [entry.displayLabel, entry.label, entry.name]
+            .compactMap { text -> String? in
+                guard let text else { return nil }
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : trimmed
+            }
+            .first ?? entry.id
     }
 
     func fetchSnapshot() async throws -> ProviderSnapshot {
@@ -114,13 +123,27 @@ actor SubStationPoolProvider: UsageProvider {
             throw UsageProviderError.needsAuth
         }
 
-        // Benched accounts (e.g. the main Claude OAuth with no active
-        // subscription) still get a ring so the whole pool is visible, but
-        // show a calm "parked" state instead of a red error — unless the pool
-        // has since started metering them "ok", in which case fall through.
+        return try Self.snapshot(
+            from: entry,
+            providerID: id,
+            displayName: displayName,
+            glyph: glyph,
+            headlineID: poolProviderKind.headlineID
+        )
+    }
+
+    static func snapshot(from entry: RHStatusEndpoint.PoolEntry,
+                         providerID: String,
+                         displayName: String,
+                         glyph: ProviderGlyph,
+                         headlineID: String?) throws -> ProviderSnapshot {
+        // Benched accounts (e.g. a Claude OAuth with no active subscription)
+        // still get a ring so the whole pool is visible, but show a calm
+        // "parked" state instead of a red error — unless the pool has since
+        // started metering them "ok", in which case fall through.
         if entry.benched == true, entry.status != "ok" {
             throw UsageProviderError.nothingMetered(
-                entry.benchedReason ?? entry.reason ?? "Benched — no active subscription"
+                entry.benchedReason ?? entry.reason ?? "Benched - no active subscription"
             )
         }
 
@@ -130,17 +153,15 @@ actor SubStationPoolProvider: UsageProvider {
         case "rateLimited":
             throw UsageProviderError.rateLimited(retryAfter: entry.retryAfterSeconds ?? 60)
         case "ok":
-            guard let usage = entry.usage else {
-                throw UsageProviderError.badResponse(status: 0)
-            }
             return ProviderSnapshot(
-                id: id,
+                id: providerID,
                 displayName: displayName,
                 glyph: glyph,
                 fidelity: .official,
                 status: .ok,
-                windows: usage.limitWindows(),
-                headlineID: "session"
+                windows: entry.usage?.windows ?? [],
+                headlineID: headlineID,
+                block: entry.usage?.block
             )
         default:
             throw UsageProviderError.badResponse(status: 0)
@@ -155,5 +176,38 @@ actor SubStationPoolProvider: UsageProvider {
     nonisolated func forgetCachedCredential() {}
     nonisolated func account() -> ProviderAccount? {
         ProviderAccount(label: entryID, plan: nil, source: "SubStation", manageURL: nil)
+    }
+}
+
+enum PoolProviderKind: String, Equatable, Hashable {
+    case anthropic
+    case openai
+    case unknown
+
+    init(rawProvider: String?) {
+        switch rawProvider?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "anthropic", "claude":
+            self = .anthropic
+        case "openai", "codex", "chatgpt":
+            self = .openai
+        default:
+            self = .unknown
+        }
+    }
+
+    var glyph: ProviderGlyph {
+        switch self {
+        case .anthropic: return .claude
+        case .openai:    return .openai
+        case .unknown:   return .third
+        }
+    }
+
+    var headlineID: String? {
+        switch self {
+        case .anthropic: return "session"
+        case .openai:    return "primary"
+        case .unknown:   return nil
+        }
     }
 }

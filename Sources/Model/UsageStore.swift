@@ -13,7 +13,8 @@ final class UsageStore: ObservableObject {
     /// succeeds. The settings row's only honest basis for offering to ask again.
     @Published private(set) var refusedAccess: Set<String> = []
 
-    private let providers: [UsageProvider]
+    private var providers: [any UsageProvider]
+    private let providerInventory: (() async -> [any UsageProvider]?)?
     /// Providers the user has switched off. They are not fetched at all — their
     /// credential is never read, which is the whole point of switching one off.
     /// Filtering the results afterwards would still touch the keychain.
@@ -62,14 +63,16 @@ final class UsageStore: ObservableObject {
     private var wakeObserver: NSObjectProtocol?
 
     init(
-        providers: [UsageProvider],
+        providers: [any UsageProvider],
         refreshInterval: TimeInterval = 60,
         idleRefreshInterval: TimeInterval = 5 * 60,
         staleAfter: TimeInterval = 15 * 60,
         archive: UsageArchive = UsageArchive(),
-        disconnected: Set<String> = []
+        disconnected: Set<String> = [],
+        providerInventory: (() async -> [any UsageProvider]?)? = nil
     ) {
         self.providers = providers
+        self.providerInventory = providerInventory
         self.refreshInterval = refreshInterval
         self.idleRefreshInterval = idleRefreshInterval
         self.staleAfter = staleAfter
@@ -178,6 +181,7 @@ final class UsageStore: ObservableObject {
     }
 
     func refresh() async {
+        await reconcileProviderInventory()
         let live = providers.filter { !disconnected.contains($0.id) }
         refreshing = Set(live.map(\.id))
         defer { refreshing = [] }
@@ -186,6 +190,36 @@ final class UsageStore: ObservableObject {
             next.append(await snapshot(from: provider))
         }
         snapshots = next
+    }
+
+    private func reconcileProviderInventory() async {
+        guard let providerInventory, let updated = await providerInventory() else { return }
+        applyProviderInventory(updated)
+    }
+
+    private func applyProviderInventory(_ updated: [any UsageProvider]) {
+        let oldIDs = Set(providers.map(\.id))
+        let newIDs = Set(updated.map(\.id))
+        providers = updated
+
+        let removed = oldIDs.subtracting(newIDs)
+        if !removed.isEmpty {
+            snapshots.removeAll { removed.contains($0.id) }
+            refreshing.subtract(removed)
+            refusedAccess.subtract(removed)
+            for id in removed { lastGood.removeValue(forKey: id) }
+            archive.save(lastGood)
+        }
+
+        var byID = Dictionary(uniqueKeysWithValues: snapshots.map { ($0.id, $0) })
+        for provider in updated where !disconnected.contains(provider.id) {
+            if byID[provider.id] == nil {
+                byID[provider.id] = Self.placeholder(provider)
+            }
+        }
+        snapshots = updated
+            .filter { !disconnected.contains($0.id) }
+            .compactMap { byID[$0.id] }
     }
 
     /// Refetch one provider, leaving the others alone.

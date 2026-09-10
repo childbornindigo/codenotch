@@ -6,6 +6,7 @@ import XCTest
 /// that reduction: dead ("GONE") lanes are dropped before mapping, a lane
 /// with no usable timestamp never gets a fabricated elapsed time, and the
 /// tooltip's busy-first ordering actually ranks busy before waiting.
+@MainActor
 final class RightHandLaneMonitorTests: XCTestCase {
     private func record(state: String?, busySince: Double? = nil,
                          lastProgress: Double? = nil) -> LaneRecord {

@@ -251,6 +251,10 @@ struct UsageResponse: Decodable {
     let fiveHour: Window?
     let sevenDay: Window?
 
+    var hasUsageKeys: Bool {
+        limits != nil || fiveHour != nil || sevenDay != nil
+    }
+
     /// `limits` is the forward-compatible shape — it grows new kinds as
     /// Anthropic adds them — so it is preferred, with the two named windows as
     /// a fallback for older responses.
