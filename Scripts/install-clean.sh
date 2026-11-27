@@ -66,6 +66,20 @@ done <<< "$DUPES"
 
 mkdir -p "$TARGET_DIR"
 ditto "$SRC" "$TARGET"
+
+# Ad-hoc sign the whole bundle. The build leaves Sparkle.framework and the app
+# with different identities; dyld then refuses to load the framework at launch
+# ("different Team IDs"). Signing deep with one identity fixes that. A stable
+# identity (Scripts/sign-local.sh) is better for keychain grants but needs a
+# GUI login keychain, so it can't run over SSH.
+SIGN_ID="${CODENOTCH_SIGN_IDENTITY:--}"
+if [ "$SIGN_ID" = "-" ] || security find-identity -p codesigning 2>/dev/null | grep -q "$SIGN_ID"; then
+  codesign --force --deep --sign "$SIGN_ID" "$TARGET" 2>&1 | tail -2 || true
+else
+  echo "signing identity '$SIGN_ID' not available; using ad-hoc"
+  codesign --force --deep --sign - "$TARGET" 2>&1 | tail -2 || true
+fi
+
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$TARGET" 2>/dev/null || true
 
 # Second sweep: the build product itself is a duplicate now that TARGET exists.
