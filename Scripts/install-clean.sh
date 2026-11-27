@@ -68,6 +68,20 @@ mkdir -p "$TARGET_DIR"
 ditto "$SRC" "$TARGET"
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$TARGET" 2>/dev/null || true
 
+# Second sweep: the build product itself is a duplicate now that TARGET exists.
+LEFTOVER="$( { mdfind "kMDItemCFBundleIdentifier == '$BUNDLE_ID'" 2>/dev/null; \
+  find "$HOME/Library/Developer/Xcode/DerivedData" -maxdepth 5 -name "$APP_NAME" -type d 2>/dev/null; } \
+  | grep -v "^$TARGET\$" | sort -u)"
+if [ -n "$LEFTOVER" ]; then
+  echo "removing build-output copies:"
+  while IFS= read -r app; do
+    [ -n "$app" ] || continue
+    echo "  $app"
+    /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -u "$app" 2>/dev/null || true
+    rm -rf "$app"
+  done <<< "$LEFTOVER"
+fi
+
 # If a LaunchAgent exists but points somewhere else, rewrite it and reload.
 if [ -f "$AGENT_PLIST" ]; then
   WANT="$TARGET/Contents/MacOS/Codenotch"
