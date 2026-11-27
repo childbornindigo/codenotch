@@ -37,6 +37,18 @@ make run
 `make run` chains `gen` (xcodegen) → `build` (xcodebuild, Debug) → launches
 the built `Codenotch.app` and kills any previously running instance first.
 
+To replace an existing install (the MacBook has several stale copies), use:
+
+```bash
+make install-clean
+```
+
+It builds Release, removes every bundle that claims `com.vinz.codenotch`
+(Downloads, ~/Applications, /Applications, old DerivedData), installs the
+fresh build into the LaunchAgent's own path, re-registers it with
+LaunchServices and relaunches. Never run `make install` by hand after that —
+duplicate copies are how you end up with several Codenotches.
+
 ## First-launch permissions
 
 Codenotch is a normal Dock app (not a menu-bar-only agent), so it shows up in

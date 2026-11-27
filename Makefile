@@ -46,7 +46,7 @@ DEV_SIGN := CODE_SIGN_IDENTITY="Apple Development" CODE_SIGN_STYLE=Manual \
 endif
 endif
 
-.PHONY: gen build test test-ci run install run-local build-local clean
+.PHONY: gen build test test-ci run install install-clean run-local build-local clean
 
 gen:
 	xcodegen generate
@@ -98,6 +98,17 @@ install: gen
 	pkill -x Codenotch || true; \
 	cp -R "$$APP" /Applications/; \
 	open /Applications/Codenotch.app
+
+# One Codenotch, everywhere: removes every stale copy that claims this bundle
+# id (Downloads, ~/Applications, /Applications, old build output), installs the
+# fresh build into the LaunchAgent's own path, re-registers it, relaunches.
+install-clean: gen
+	xcodebuild -project $(PROJECT) -scheme $(SCHEME) -destination '$(DEST)' \
+		-configuration Release $(DEV_SIGN) build
+	@APP=$$(xcodebuild -project $(PROJECT) -scheme $(SCHEME) -destination '$(DEST)' \
+		-configuration Release -showBuildSettings 2>/dev/null \
+		| awk -F' = ' '/ BUILT_PRODUCTS_DIR/ {print $$2; exit}')/Codenotch.app; \
+	Scripts/install-clean.sh "$$APP"
 
 clean:
 	rm -rf build DerivedData $(PROJECT)
