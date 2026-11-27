@@ -153,14 +153,24 @@ actor SubStationPoolProvider: UsageProvider {
         case "rateLimited":
             throw UsageProviderError.rateLimited(retryAfter: entry.retryAfterSeconds ?? 60)
         case "ok":
+            let windows = entry.usage?.windows ?? []
+            // Anthropic dropped the 5-hour session window; with only the weekly
+            // window left, the declared "session" headline matches nothing and
+            // the ring renders blank. Fall back to the weekly window, then to
+            // whatever the first window is.
+            let resolvedHeadline: String? = {
+                guard let headlineID else { return nil }
+                if windows.contains(where: { $0.id == headlineID }) { return headlineID }
+                return windows.first(where: { $0.id.hasPrefix("weekly") })?.id ?? windows.first?.id
+            }()
             return ProviderSnapshot(
                 id: providerID,
                 displayName: displayName,
                 glyph: glyph,
                 fidelity: .official,
                 status: .ok,
-                windows: entry.usage?.windows ?? [],
-                headlineID: headlineID,
+                windows: windows,
+                headlineID: resolvedHeadline,
                 block: entry.usage?.block
             )
         default:

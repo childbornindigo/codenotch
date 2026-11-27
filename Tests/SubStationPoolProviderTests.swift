@@ -89,6 +89,21 @@ final class SubStationPoolProviderTests: XCTestCase {
         XCTAssertEqual(snapshot.usedFraction, 0.25)
     }
 
+    func testAnthropicHeadlineFallsBackToWeeklyWhenSessionWindowIsGone() throws {
+        let weeklyOnly = entry(id: "acct", provider: "anthropic", status: "ok",
+                               usage: usage(id: "weekly_all", label: "All models", usedFraction: 0.68))
+        let snapshot = try SubStationPoolProvider.snapshot(
+            from: weeklyOnly,
+            providerID: "substation-acct",
+            displayName: "Acct",
+            glyph: .claude,
+            headlineID: "session"
+        )
+
+        XCTAssertEqual(snapshot.headlineID, "weekly_all")
+        XCTAssertEqual(snapshot.usedFraction, 0.68)
+    }
+
     @MainActor
     func testRuntimeInventoryAddsAndRemovesProvidersOnRefresh() async {
         let script = InventoryScript([
